@@ -19,7 +19,7 @@ type streamOnline struct {
 	snapshotConn *pgx.Conn
 }
 
-func newOnlineStreamer(dsn string, cfg config.Config, m metric.Metric, listenerFunc ListenerFunc) Streamer {
+func newOnlineStreamer(dsn string, cfg config.Config, m metric.Metric, listenerFunc ListenerFunc) streamOnline {
 	return streamOnline{
 		stream: &stream{
 			conn:         pq.NewConnectionTemplate(dsn),
@@ -39,8 +39,8 @@ func newOnlineStreamer(dsn string, cfg config.Config, m metric.Metric, listenerF
 
 func (s *streamOnline) Open(ctx context.Context) error {
 	//
-	s.handlePayload()
-	s.conn.(ctx)
+	//	s.handlePayload()
+	//	s.conn.(ctx)
 
 	// loop
 	// low

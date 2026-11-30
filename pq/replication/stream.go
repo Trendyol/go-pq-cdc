@@ -697,6 +697,12 @@ func (s *stream) process(ctx context.Context) {
 	panic(err)
 }
 
+type lastGatedTx struct {
+	commitLSN pq.LSN
+	xid       uint32
+	gated     bool
+}
+
 // processLoop delivers messages to the listener until the context is done or
 // the message channel is closed. It returns an error only when the visibility
 // guard can no longer certify visibility (failMode: closed, or a guard error).
@@ -709,11 +715,8 @@ func (s *stream) processLoop(ctx context.Context) error {
 	// The transaction gated last, as (xid, commitLSN): xid alone repeats after
 	// wraparound, the pair never does. gated is false until the first gate so
 	// that a zero pair is never mistaken for "already gated".
-	var lastGated struct {
-		commitLSN pq.LSN
-		xid       uint32
-		gated     bool
-	}
+
+	var lastGated lastGatedTx
 
 	for {
 		select {
@@ -729,61 +732,95 @@ func (s *stream) processLoop(ctx context.Context) error {
 				continue
 			}
 
-			// Ack only advances the confirmed position in memory; the standby
-			// status update is flushed to Postgres by the sink loop (idle-timeout
-			// and keepalive-reply paths). Sending it here per message serializes
-			// every ack behind the sink's connMu-held read, collapsing throughput
-			// to a few messages/sec while a buffered transaction is drained.
-			// ponytail: coalesced via sink idle/keepalive flush; add a periodic
-			// in-sink flush if retention lag under sustained no-gap load matters.
-			ackFunc := func() error {
-				s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
-				return nil
-			}
-
-			if s.isHeartbeatMessage(msg.message) {
-				if err := ackFunc(); err != nil {
-					logger.Error("heartbeat auto-ack failed", "error", err)
+			if err := s.processMessage(ctx, &lastGated, msg); err != nil {
+				if ctx.Err() != nil {
+					// Shutting down mid-wait: the message remains unacknowledged
+					// and is redelivered after restart.
+					logger.Info("postgres message process stopped")
+					return nil
 				}
-				continue
+				return err
 			}
-
-			// Gate once per transaction, on its first message.
-			if s.guard != nil && (!lastGated.gated || msg.xid != lastGated.xid || msg.commitLSN != lastGated.commitLSN) {
-				if err := s.gate(ctx, msg.xid, msg.commitLSN); err != nil {
-					if ctx.Err() != nil {
-						// Shutting down mid-wait: never dispatch an uncertified message.
-						// It stays un-acked and is redelivered after restart.
-						logger.Info("postgres message process stopped")
-						return nil
-					}
-					return err
-				}
-				lastGated.xid, lastGated.commitLSN, lastGated.gated = msg.xid, msg.commitLSN, true
-			}
-
-			lCtx := &ListenerContext{
-				Context:   ctx,
-				Message:   msg.message,
-				Ack:       ackFunc,
-				Xid:       msg.xid,
-				CommitLSN: msg.commitLSN,
-			}
-
-			switch lCtx.Message.(type) {
-			case *format.Insert:
-				s.metric.InsertOpIncrement(1)
-			case *format.Delete:
-				s.metric.DeleteOpIncrement(1)
-			case *format.Update:
-				s.metric.UpdateOpIncrement(1)
-			}
-
-			start := time.Now().UTC()
-			s.listenerFunc(lCtx)
-			s.metric.SetProcessLatency(time.Since(start).Nanoseconds())
 		}
 	}
+}
+
+// processMessage acknowledges heartbeats or gates and dispatches data messages.
+// If gating fails, the message is neither acknowledged nor dispatched.
+func (s *stream) processMessage(ctx context.Context, lastGated *lastGatedTx, msg *Message) error {
+
+	// Ack advances only the in-memory confirmed position.
+	// The sink loop flushes standby status updates to Postgres.
+	// Keep the existing detailed performance comment here.
+	ackFunc := func() error {
+		s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
+		return nil
+	}
+
+	// heartbeat messages skips gating and dispatching to listener
+	if s.isHeartbeatMessage(msg.message) {
+		if err := ackFunc(); err != nil {
+			logger.Error("heartbeat auto-ack failed", "error", err)
+		}
+		return nil // Heartbeat handled; do not gate or dispatch it.
+	}
+
+	if err := s.gateTx(ctx, lastGated, msg); err != nil {
+		return err
+	}
+
+	s.dispatchToListener(ctx, msg, ackFunc)
+	return nil
+}
+
+// gateTx calls gate if guard is configured and msg is not gated yet
+// and updates lastGated only after the gate succeeds.
+func (s *stream) gateTx(ctx context.Context, lastGated *lastGatedTx, msg *Message) error {
+	if s.guard == nil {
+		return nil
+	}
+
+	alreadyGated := lastGated.gated && msg.xid == lastGated.xid && msg.commitLSN == lastGated.commitLSN
+	if alreadyGated {
+		return nil
+	}
+
+	if err := s.gate(ctx, msg.xid, msg.commitLSN); err != nil {
+		return err
+	}
+
+	lastGated.xid = msg.xid
+	lastGated.commitLSN = msg.commitLSN
+	lastGated.gated = true
+
+	return nil
+}
+
+// dispatchToListener sends the message to listenerFunc while intentionally incrementing metrics
+// to prevent accidental message dispatching without metrics update.
+// The caller must provide ackFunc to acknowledge msg. The function passes
+// ackFunc to the listener through ListenerContext.Ack; it does not call it.
+func (s *stream) dispatchToListener(ctx context.Context, msg *Message, ackFunc func() error) {
+	lCtx := &ListenerContext{
+		Context:   ctx,
+		Message:   msg.message,
+		Ack:       ackFunc,
+		Xid:       msg.xid,
+		CommitLSN: msg.commitLSN,
+	}
+
+	switch lCtx.Message.(type) {
+	case *format.Insert:
+		s.metric.InsertOpIncrement(1)
+	case *format.Delete:
+		s.metric.DeleteOpIncrement(1)
+	case *format.Update:
+		s.metric.UpdateOpIncrement(1)
+	}
+
+	start := time.Now().UTC()
+	s.listenerFunc(lCtx)
+	s.metric.SetProcessLatency(time.Since(start).Nanoseconds())
 }
 
 // gate waits until xid is visible on the primary and, when replicas are

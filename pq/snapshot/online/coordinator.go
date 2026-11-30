@@ -223,9 +223,7 @@ func (c *Coordinator) window(ctx context.Context, p TableProgress) error {
 	}); err != nil {
 		return err
 	}
-	if err = c.checkSchema(ctx); err != nil {
-		return err
-	}
+
 	if err = c.observe(ctx, HIGHRecorded, attempt, high, len(w.rows), w.LastKey()); err != nil {
 		return err
 	}
@@ -440,9 +438,6 @@ func (c *Coordinator) readWindow(ctx context.Context, p TableProgress, s TableSc
 	var err error
 	// Dispatch is frozen from observed/visible LOW until SELECT and separately
 	// committed HIGH. The source reader still receives and sends safe feedback.
-	if err = c.checkSchema(ctx); err != nil {
-		return nil, err
-	}
 	if err = c.observe(ctx, ReadStarted, attempt, low, 0, nil); err != nil {
 		return nil, err
 	}

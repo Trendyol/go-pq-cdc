@@ -90,9 +90,9 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 		return newSnapshotOnlyConnector(ctx, cfg, listenerFunc)
 	}
 
-	if cfg.IsOnlineSnapshotMode() {
-		newOnlineSnapshotConnector(ctx, cfg, listenerFunc)
-	}
+	// if cfg.IsOnlineSnapshotMode() {
+	//	newOnlineSnapshotConnector(ctx, cfg, listenerFunc)
+	//}
 
 	// Normal CDC mode: full setup with publication, slot, stream
 	// Normal connection for publication setup
@@ -272,12 +272,12 @@ func (c *connector) Start(ctx context.Context) {
 	}
 
 	// incremental snapshot mode
-	if c.cfg.IsOnlineSnapshotMode() {
-		// TODO: setup online snapshot + CDC
-		// skips snapshot.Enabled check since it's reserved for snapshotting before CDC stream starts
+	// if c.cfg.IsOnlineSnapshotMode() {
+	//	// TODO: setup online snapshot + CDC
+	//	// skips snapshot.Enabled check since it's reserved for snapshotting before CDC stream starts
 
-		return
-	}
+	//	return
+	//}
 
 	// Snapshot Pre-phase (optional): Prepare → CreateSlot → Execute
 	// This happens BEFORE the normal CDC flow to avoid data loss

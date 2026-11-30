@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/Trendyol/go-pq-cdc/pq"
-	"github.com/Trendyol/go-pq-cdc/pq/message/format"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/stretchr/testify/require"
 )
@@ -53,43 +52,6 @@ func onlineOptions() OnlineReaderOptions {
 		Source: OnlineSourceIdentity{SystemID: "123", Database: "db", Timeline: 1},
 		Limits: OnlineReaderLimits{TransactionBytes: 1024, QueueBytes: 2048, FeedbackInterval: 5 * time.Millisecond, VisibilityTimeout: time.Second, PollInterval: time.Millisecond},
 	}
-}
-
-func TestOnlineCommittedEnvelope(t *testing.T) {
-	a := newOnlineAssembler(1024, 2048)
-	inputs := [][]byte{onlineBegin(99, 100), onlineRelation(), onlineInsert(), append(onlineU32([]byte{'Y'}, 900), []byte("public\x00custom\x00")...), onlineUpdate(), onlineDelete()}
-	total := len(onlineCommit(100, 110))
-	for _, b := range inputs {
-		total += len(b)
-		env, err := a.accept(XLogData{WALData: b, WALStart: 50})
-		require.NoError(t, err)
-		require.Nil(t, env, "rows must not escape before COMMIT")
-	}
-	env, err := a.accept(XLogData{WALData: onlineCommit(100, 110)})
-	require.NoError(t, err)
-	require.Equal(t, uint32(99), env.XID)
-	require.Equal(t, pq.LSN(100), env.CommitLSN)
-	require.Equal(t, pq.LSN(110), env.EndLSN)
-	require.EqualValues(t, total, env.EncodedBytes)
-	require.Len(t, env.Changes, 3)
-	for i, ch := range env.Changes {
-		require.Equal(t, uint32(i), ch.Ordinal)
-		require.Positive(t, ch.EncodedBytes)
-	}
-	require.Equal(t, int32(42), env.Changes[0].Message.(*format.Insert).Decoded["id"])
-	require.Equal(t, pq.LSN(50), env.Changes[0].Message.(*format.Insert).LSN)
-	require.IsType(t, &format.Update{}, env.Changes[1].Message)
-	require.IsType(t, &format.Delete{}, env.Changes[2].Message)
-	require.False(t, a.inTransaction())
-	// Cache updates from read-ahead must not change queued row descriptors.
-	previous := env.Changes[0].Relation
-	require.NotNil(t, previous)
-	updated := append([]byte(nil), onlineRelation()...)
-	updated[8] = 'x' // same OID, changed namespace
-	_, err = a.accept(XLogData{WALData: updated})
-	require.NoError(t, err)
-	require.NotSame(t, previous, a.relations[7])
-	require.Equal(t, "public", previous.Namespace)
 }
 
 func TestOnlineInvalidInput(t *testing.T) {

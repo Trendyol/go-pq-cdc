@@ -6,3 +6,5 @@ go.work
 go.work.sum
 integration_test/testdata/tmp/
 /example/replica-discovery-dns/replica-discovery-dns
+graphify-out/
+.cursor/

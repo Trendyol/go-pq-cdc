@@ -17,12 +17,16 @@ const (
 
 // Snapshot represents a snapshot event
 type Snapshot struct {
-	ServerTime time.Time
-	Data       map[string]any
-	EventType  SnapshotEventType
-	Table      string
-	Schema     string
-	LSN        pq.LSN
-	TotalRows  int64
-	IsLast     bool
+	ServerTime  time.Time
+	Data        map[string]any
+	EventType   SnapshotEventType
+	Table       string
+	Schema      string
+	LSN         pq.LSN
+	TotalRows   int64
+	IsLast      bool
+	LastInChunk bool // Final row of a nonempty chunk, including a full chunk.
 }
+
+// EndsChunk reports whether the source will finish the chunk after this row.
+func (s *Snapshot) EndsChunk() bool { return s.LastInChunk }

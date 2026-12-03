@@ -470,19 +470,23 @@ func (s *Snapshotter) processChunk(ctx context.Context, conn pq.Connection, chun
 
 	// Process each row
 	for i, row := range result.Rows {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
 		rowData := s.parseRow(result.FieldDescriptions, row)
 
-		isLast := (i == len(result.Rows)-1) && (rowCount < chunk.ChunkSize)
+		lastInChunk := i == len(result.Rows)-1
 
 		// Send data event
 		_ = handler(&format.Snapshot{
-			EventType:  format.SnapshotEventTypeData,
-			Table:      chunk.TableName,
-			Schema:     chunk.TableSchema,
-			Data:       rowData,
-			ServerTime: chunkTime,
-			LSN:        lsn,
-			IsLast:     isLast,
+			EventType:   format.SnapshotEventTypeData,
+			Table:       chunk.TableName,
+			Schema:      chunk.TableSchema,
+			Data:        rowData,
+			ServerTime:  chunkTime,
+			LSN:         lsn,
+			IsLast:      lastInChunk && rowCount < chunk.ChunkSize,
+			LastInChunk: lastInChunk,
 		})
 	}
 

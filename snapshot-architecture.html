@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Snapshot + CDC architecture — Debezium vs go-pq-cdc (online branch)</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1d2129; --line:#2b303b;
+    --ink:#e6e9ef; --dim:#98a0b0; --faint:#6b7386;
+    --snap:#d99b3c; --snap-bg:#2a2113;
+    --stream:#4a9eff; --stream-bg:#121e2e;
+    --meta:#a878e0; --meta-bg:#1e1629;
+    --gap:#e2574c; --gap-bg:#2b1614;
+    --ok:#3fbf8f; --ok-bg:#12241d;
+    --dbz:#7c8cff; --gopq:#3fbf8f;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; padding:40px 28px 90px; background:var(--bg); color:var(--ink);
+    font:14px/1.6 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif;
+  }
+  .wrap{max-width:1180px;margin:0 auto}
+  h1{font-size:24px;font-weight:650;letter-spacing:-.2px;margin:0 0 6px}
+  h2{font-size:17px;font-weight:600;margin:52px 0 4px;letter-spacing:-.1px}
+  h2 .tag{font:11px/1 ui-monospace,monospace;color:var(--faint);letter-spacing:.06em;margin-left:10px;vertical-align:2px}
+  h3{font-size:13px;font-weight:600;color:var(--dim);margin:28px 0 10px;text-transform:uppercase;letter-spacing:.08em}
+  p{margin:10px 0;color:var(--dim);max-width:76ch}
+  p.lead{color:var(--ink);font-size:15px}
+  code,.m{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  .m{color:var(--ink)}
+  .sub{color:var(--faint);font-size:12px}
+
+  .legend{display:flex;flex-wrap:wrap;gap:18px;margin:18px 0 0;padding:14px 16px;
+    background:var(--panel);border:1px solid var(--line);border-radius:10px}
+  .legend div{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--dim)}
+  .sw{width:11px;height:11px;border-radius:3px;flex:0 0 auto}
+
+  .lane{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:20px 22px;margin:18px 0}
+  .lane-title{display:flex;align-items:center;gap:10px;margin:0 0 4px;font-weight:600;font-size:14px}
+  .who{font:11px/1 ui-monospace,monospace;padding:4px 8px;border-radius:5px;letter-spacing:.03em}
+  .who.dbz{background:#1b1e33;color:var(--dbz);border:1px solid #2c3260}
+  .who.gopq{background:#12241d;color:var(--gopq);border:1px solid #1f4a3a}
+
+  .node{border-radius:9px;padding:12px 14px;border:1px solid var(--line);
+        background:var(--panel2);position:relative}
+  .node .t{font-weight:600;font-size:13px;margin-bottom:3px}
+  .node .d{font-size:12.5px;color:var(--dim);line-height:1.55}
+  .node .d .m{color:#c8cfdd}
+  .node.snap{background:var(--snap-bg);border-color:#4a3a1c}
+  .node.snap .t{color:var(--snap)}
+  .node.stream{background:var(--stream-bg);border-color:#1d3350}
+  .node.stream .t{color:var(--stream)}
+  .node.meta{background:var(--meta-bg);border-color:#34254a}
+  .node.meta .t{color:var(--meta)}
+  .node.gap{background:var(--gap-bg);border-color:#4a2420}
+  .node.gap .t{color:var(--gap)}
+  .node.ok{background:var(--ok-bg);border-color:#1d4034}
+  .node.ok .t{color:var(--ok)}
+
+  .arrow{display:flex;align-items:center;gap:10px;padding:5px 0 5px 22px;color:var(--faint)}
+  .arrow .bar{width:2px;height:16px;background:var(--line);flex:0 0 auto;margin-left:-1px}
+  .arrow .lbl{font-size:11.5px;color:var(--faint)}
+
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:880px){.grid2{grid-template-columns:1fr}}
+
+  .loop{border:1px dashed #2f3646;border-radius:12px;padding:16px 16px 6px;margin:12px 0;position:relative}
+  .loop>.loophead{position:absolute;top:-9px;left:14px;background:var(--panel);padding:0 8px;
+    font:11px/1 ui-monospace,monospace;color:var(--faint);letter-spacing:.05em}
+
+  .hook{display:grid;grid-template-columns:130px 1fr;gap:12px;align-items:start;
+    padding:9px 0;border-bottom:1px solid #22262f}
+  .hook:last-child{border-bottom:0}
+  .hook .k{font:11.5px/1.5 ui-monospace,monospace;color:#8b94a8}
+  .hook .v{font-size:12.5px;color:var(--dim)}
+  .hl{color:var(--snap);font-weight:600}
+  .hl2{color:var(--stream);font-weight:600}
+
+  table{width:100%;border-collapse:collapse;margin:16px 0;font-size:12.5px}
+  th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+  th{font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--faint);font-weight:600}
+  td:first-child{color:var(--dim);width:150px}
+  tr:last-child td{border-bottom:0}
+  .col-dbz{color:#b9c1ff}
+  .col-gopq{color:#8fe3c4}
+
+  .note{border-left:2px solid var(--snap);padding:2px 0 2px 14px;margin:16px 0;color:var(--dim);font-size:13px}
+  .note b{color:var(--ink)}
+  .warn{border-left-color:var(--gap)}
+
+  .foot{margin-top:60px;padding-top:18px;border-top:1px solid var(--line);color:var(--faint);font-size:11.5px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Snapshot + CDC architecture</h1>
+<p class="lead">Debezium (open source, <code>main</code>) vs the <code>go-pq-cdc</code> <code>build/online-staging-core</code> branch. Every box below is a real class or function.</p>
+
+<div class="legend">
+  <div><span class="sw" style="background:var(--snap)"></span> snapshot read path</div>
+  <div><span class="sw" style="background:var(--stream)"></span> CDC / replication stream</div>
+  <div><span class="sw" style="background:var(--meta)"></span> durable state / offsets</div>
+  <div><span class="sw" style="background:var(--gap)"></span> ordering gap or barrier</div>
+  <div><span class="sw" style="background:var(--ok)"></span> terminal / steady state</div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<h2>1 · Debezium — initial (passive) snapshot <span class="tag">PostgresSnapshotChangeEventSource</span></h2>
+<p>Two phases, strictly ordered by <code class="m">ChangeEventSourceCoordinator.executeChangeEventSources()</code>. Nothing consumes the WAL during phase 1.</p>
+
+<div class="lane">
+  <div class="lane-title"><span class="who dbz">debezium</span> phase 1 — snapshot, streaming not yet started</div>
+  <div class="node snap">
+    <div class="t">PostgresSnapshotChangeEventSource.execute()</div>
+    <div class="d">
+      opens <span class="m">REPEATABLE READ</span> transaction &nbsp;·&nbsp; creates replication slot, keeps <span class="m">consistent_point</span><br>
+      for each table: keyset-paginated <span class="m">SELECT</span> → <span class="m">dispatcher.dispatchSnapshotEvent(...)</span> → READ events, op=<span class="m">r</span><br>
+      writes its own offset with <span class="m">snapshot=true</span>
+    </div>
+  </div>
+  <div class="arrow"><span class="bar"></span><span class="lbl">returns <span class="m">SnapshotResult{COMPLETED, offset}</span></span></div>
+  <div class="node gap">
+    <div class="t">hard gap — CDC is not consumed here</div>
+    <div class="d">Writes that land during the snapshot are not deduplicated live. They are recovered by replaying the WAL from <span class="m">consistent_point</span> once streaming opens. Snapshot reads and stream writes meet only at the sink.</div>
+  </div>
+  <div class="arrow"><span class="bar"></span><span class="lbl">coordinator switches phase</span></div>
+  <div class="node stream">
+    <div class="t">PostgresStreamingChangeEventSource.execute()</div>
+    <div class="d"><span class="m">START_REPLICATION</span> at <span class="m">consistent_point</span> → replay backlog → steady CDC</div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<h2>2 · Debezium — incremental (online) snapshot <span class="tag">AbstractIncrementalSnapshotChangeEventSource</span></h2>
+<p class="lead">One CDC loop. The snapshot is a subscriber spliced into it, not a separate phase.</p>
+
+<div class="lane">
+  <div class="loop">
+    <div class="loophead">processMessages() — the only replication loop in the connector</div>
+
+    <div class="hook">
+      <div class="k">read</div>
+      <div class="v"><span class="m">stream.readPending(msg -&gt; processReplicationMessages(...))</span></div>
+    </div>
+    <div class="hook">
+      <div class="k">decode</div>
+      <div class="v"><span class="m">PgOutputMessageDecoder</span> / <span class="m">PgProtoMessageDecoder</span></div>
+    </div>
+    <div class="hook">
+      <div class="k">dispatch</div>
+      <div class="v"><span class="m">EventDispatcher.dispatchDataChangeEvent(...)</span></div>
+    </div>
+    <div class="hook">
+      <div class="k">▶ hook 1</div>
+      <div class="v"><span class="hl">incrSource.processMessage(partition, collectionId, key, offset)</span><br>
+      → <span class="m">deduplicateWindow()</span> → <span class="m">window.remove(key)</span> &nbsp;<span class="sub">— live dedup against the open window</span></div>
+    </div>
+    <div class="hook">
+      <div class="k">emit</div>
+      <div class="v"><span class="m">streamingReceiver.changeRecord(...)</span> → Kafka</div>
+    </div>
+    <div class="hook">
+      <div class="k">▶ hook 2</div>
+      <div class="v"><span class="hl">dispatchHeartbeatEventAlsoToIncrementalSnapshot()</span> when idle → <span class="m">processHeartbeat()</span></div>
+    </div>
+    <div class="hook">
+      <div class="k">commit</div>
+      <div class="v"><span class="m">connection.commit()</span> &nbsp;<span class="sub">skipped while pre-snapshot catch-up streaming</span></div>
+    </div>
+  </div>
+</div>
+
+<h3>The watermark feedback cycle</h3>
+<div class="lane">
+  <div class="node snap">
+    <div class="t">readChunk() — reached from inside the loop, via closeWindow()</div>
+    <div class="d">
+      <span class="m">context.startNewChunk()</span><br>
+      <span class="m">emitWindowOpen()</span> → <span class="m">INSERT &lt;signal&gt; "&lt;chunkId&gt;-open"</span> &nbsp;← LOW<br>
+      <span class="m">createDataEventsForTable()</span> → SELECT rows → <span class="m">window.put(keyStruct, row)</span> (LinkedHashMap)<br>
+      <span class="m">emitWindowClose()</span> → <span class="m">INSERT &lt;signal&gt; "&lt;chunkId&gt;-close"</span> &nbsp;← HIGH
+    </div>
+  </div>
+  <div class="arrow"><span class="bar"></span><span class="lbl">those two rows travel through the WAL</span></div>
+  <div class="node stream">
+    <div class="t">…and come back as ordinary CDC events</div>
+    <div class="d"><span class="m">processMessage()</span> → <span class="m">closeWindow(id, offset)</span> → <span class="m">sendWindowEvents()</span> → buffered rows dispatched as READs → <span class="m">readChunk()</span> for the next chunk</div>
+  </div>
+  <div class="arrow"><span class="bar"></span><span class="lbl">self-sustaining — no timer, no polling</span></div>
+</div>
+
+<p class="sub">State that survives restart: <span class="m">IncrementalSnapshotContext</span> inside the offset. <span class="m">init()</span> sees <span class="m">snapshotRunning()</span> and calls <span class="m">readChunk()</span> again.</p>
+
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<h2>3 · go-pq-cdc online branch — pull-based, two sequential drivers <span class="tag">pq/snapshot/online/coordinator.go</span></h2>
+<p class="lead">One reader goroutine, but two <em>different</em> driver loops in sequence — not one loop with hooks.</p>
+
+<div class="lane">
+  <div class="node stream">
+    <div class="t">reader goroutine — <span class="m">online.OnlineReader</span></div>
+    <div class="d">
+      <span class="m">for { &lt;-c.request ; env := c.Reader.Next(run) ; c.incoming &lt;- env }</span><br>
+      pull/request-response. Nothing arrives unless the coordinator asks.<br>
+      <span class="m">Next()</span> blocks until an envelope passes <span class="hl">the visibility gate</span>.
+    </div>
+  </div>
+  <div class="arrow"><span class="bar"></span><span class="lbl">Coordinator.Run(): deliverSnapshot(run) <b>then</b> runCDC(run)</span></div>
+</div>
+
+<div class="grid2">
+  <div class="lane">
+    <div class="lane-title"><span class="who gopq">branch</span> driver A — deliverSnapshot()</div>
+    <div class="node snap">
+      <div class="t">for each table → for each window</div>
+      <div class="d">
+        <span class="m">beginWindow()</span>: RegisterAttempt → <span class="hl">EmitLOW</span> → <span class="m">through(low)</span> → RecordLOW → ack(low)<br><br>
+        <span class="m">readWindow()</span>: checkSchema → <span class="m">ReadPage()</span> (keyset SELECT) → <span class="m">NewReadWindow(rows)</span><br><br>
+        <span class="hl">EmitHIGH</span> → <span class="m">through(high, w)</span> → RecordHIGH → checkSchema<br><br>
+        deliver <span class="m">w.Reads(...)</span> → handler<br><br>
+        <span class="m">completeWindow()</span> → ack(high)
+      </div>
+    </div>
+    <p class="sub"><span class="m">through()</span> is the interleave point: it pulls envelopes until the marker returns, applying every intervening CDC event through the handler and calling <span class="m">w.Conflict(table, key)</span> to drop it from the read window.</p>
+  </div>
+
+  <div class="lane">
+    <div class="lane-title"><span class="who gopq">branch</span> driver B — runCDC()</div>
+    <div class="node stream">
+      <div class="t">select loop</div>
+      <div class="d">
+        <span class="m">case &lt;-c.incoming:</span> → <span class="m">process(run, env, nil, nil)</span> → requestNext<br>
+        <span class="m">case &lt;-heartbeat.C:</span> → <span class="m">Store.EmitHeartbeat()</span><br>
+        <span class="m">case &lt;-checkpoint.C:</span> → <span class="m">Store.Checkpoint()</span> + <span class="m">ack(frontier)</span><br>
+        <span class="m">case &lt;-run.Done() / Store.Done() / Reader.Done():</span> → return
+      </div>
+    </div>
+    <p class="sub">From here on the window machinery is dormant. Same <span class="m">OnlineReader</span>, different drive loop, no dedup, no <span class="m">through()</span>.</p>
+  </div>
+</div>
+
+<h3>One window, in LSN order</h3>
+<div class="lane">
+  <div class="node meta">
+    <div class="t">the barrier the branch adds — absent in Debezium</div>
+    <div class="d"><span class="m">online_visibility.go</span>: <span class="m">pg_current_snapshot()</span> polled until <span class="m">snap.visible(xid)</span>, via <span class="m">pg_control_system()</span>. Every committed envelope must clear this before the coordinator may see it. A logical COMMIT alone is not treated as a SQL visibility barrier — a later page read must not revive a stale row.</div>
+  </div>
+  <div class="arrow"><span class="bar"></span><span class="lbl">ordering token = durable metadata tables, not an in-band signal row</span></div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<h2>4 · Overlay — same axis, both designs</h2>
+
+<div class="lane">
+  <div class="grid2">
+    <div>
+      <h3 style="margin-top:0">Debezium incremental</h3>
+      <div class="node stream"><div class="t">ONE loop</div><div class="d"><span class="m">processMessages()</span> with 3 hook points</div></div>
+      <div class="arrow"><span class="bar"></span><span class="lbl">snapshot code runs <b>on this thread</b>, re-entered from hook 1</span></div>
+      <div class="node snap"><div class="t">readChunk / closeWindow</div><div class="d">push-driven: WAL event arrives → hook fires → window closes</div></div>
+      <div class="arrow"><span class="bar"></span><span class="lbl">signal table round-trip through WAL</span></div>
+      <div class="node meta"><div class="t">IncrementalSnapshotContext</div><div class="d">window + chunk position live in the offset</div></div>
+    </div>
+    <div>
+      <h3 style="margin-top:0">go-pq-cdc online</h3>
+      <div class="node stream"><div class="t">ONE reader, TWO drivers</div><div class="d"><span class="m">deliverSnapshot()</span> ⟶ <span class="m">runCDC()</span>, sequential</div></div>
+      <div class="arrow"><span class="bar"></span><span class="lbl">snapshot code runs <b>on the coordinator thread</b>, pulling envelopes</span></div>
+      <div class="node snap"><div class="t">window() / through()</div><div class="d">pull-driven: coordinator asks for the next envelope until marker matches</div></div>
+      <div class="arrow"><span class="bar"></span><span class="lbl">metadata tables + visibility gate</span></div>
+      <div class="node meta"><div class="t">cdc_online.{jobs,table_progress,windows}</div><div class="d">window + cursor are first-class rows, pruned to 16</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<h2>5 · Side by side</h2>
+
+<table>
+  <tr>
+    <th></th>
+    <th class="col-dbz">Debezium</th>
+    <th class="col-gopq">go-pq-cdc online</th>
+  </tr>
+  <tr>
+    <td>phase owner</td>
+    <td><code class="m">ChangeEventSourceCoordinator</code></td>
+    <td><code class="m">Coordinator.Run()</code></td>
+  </tr>
+  <tr>
+    <td>snapshot engine</td>
+    <td><code class="m">AbstractIncrementalSnapshotChangeEventSource</code></td>
+    <td><code class="m">online/coordinator.go</code> + <code class="m">reader.go</code></td>
+  </tr>
+  <tr>
+    <td>integration style</td>
+    <td>observer hooks into a push loop</td>
+    <td>request/response pull (<code class="m">requestNext</code> → <code class="m">incoming</code>)</td>
+  </tr>
+  <tr>
+    <td>drive loops</td>
+    <td>one loop, re-entrant</td>
+    <td>two sequential drivers</td>
+  </tr>
+  <tr>
+    <td>threads</td>
+    <td>snapshot runs on the streaming thread</td>
+    <td>reader goroutine + coordinator goroutine</td>
+  </tr>
+  <tr>
+    <td>ordering token</td>
+    <td>signal table rows, in-band through WAL</td>
+    <td>metadata tables, read back out-of-band</td>
+  </tr>
+  <tr>
+    <td>LOW / HIGH</td>
+    <td><code class="m">emitWindowOpen</code> / <code class="m">emitWindowClose</code></td>
+    <td><code class="m">EmitLOW</code> / <code class="m">EmitHIGH</code> (+ <code class="m">through()</code>)</td>
+  </tr>
+  <tr>
+    <td>window buffer</td>
+    <td>in-memory <code class="m">LinkedHashMap</code></td>
+    <td><code class="m">ReadWindow</code>, conflicts dropped by key</td>
+  </tr>
+  <tr>
+    <td>dedup</td>
+    <td><code class="m">deduplicateWindow()</code> from <code class="m">processMessage</code></td>
+    <td><code class="m">w.Conflict(table, key)</code> inside <code class="m">process()</code></td>
+  </tr>
+  <tr>
+    <td>visibility barrier</td>
+    <td>none — the WAL round-trip is the token</td>
+    <td><code class="m">pg_current_snapshot()</code> poll per XID</td>
+  </tr>
+  <tr>
+    <td>durable state</td>
+    <td>offset context</td>
+    <td><code class="m">jobs</code> / <code class="m">table_progress</code> / <code class="m">windows</code></td>
+  </tr>
+  <tr>
+    <td>restart</td>
+    <td><code class="m">init()</code> → <code class="m">readChunk()</code></td>
+    <td><code class="m">GetTable()</code> → resume cursor, or <code class="m">AbandonAttempt()</code></td>
+  </tr>
+  <tr>
+    <td>trigger</td>
+    <td>signal, anytime, per table</td>
+    <td>config, initial snapshot only, all tables</td>
+  </tr>
+  <tr>
+    <td>scope</td>
+    <td>general, all connectors</td>
+    <td>narrow: int PK, REPLICA IDENTITY FULL, proto 1, no failover</td>
+  </tr>
+</table>
+
+<!-- ══════════════════════════════════════════════════════════════════ -->
+<h2>6 · What actually differs, and why it matters</h2>
+
+<div class="note">
+  <b>The CDC stream itself is the same code in both.</b> Debezium uses one
+  <code class="m">PostgresStreamingChangeEventSource</code> for passive and incremental snapshots; the branch uses
+  one <code class="m">OnlineReader</code> for the snapshot windows and for steady CDC.
+  Neither forks the decoder, the slot, or the protocol path.
+</div>
+
+<div class="note">
+  <b>Debezium interleaves by push; the branch interleaves by pull.</b> Debezium's snapshot code is re-entered
+  from inside the stream loop when a watermark event arrives. The branch's coordinator instead asks the reader
+  for the next envelope, in a loop, until the marker matches. Push gives lower latency and one thread; pull gives
+  an explicit place to stop and the ability to hold ACK back deterministically.
+</div>
+
+<div class="note">
+  <b>The branch keeps window state in the database; Debezium keeps it in the offset.</b>
+  That is why the branch can reason about a half-finished window after a crash
+  (<code class="m">AbandonAttempt</code>, <code class="m">ResumeJob</code>, generation checks) without replaying the stream.
+  It is also why it needs <code class="m">ProvisionSQL</code>, grants on <code class="m">cdc_online</code>, and
+  <code class="m">pg_control_system()</code> permission.
+</div>
+
+<div class="note warn">
+  <b>Two honest consequences.</b> (1) The visibility gate is extra work per transaction — Debezium does not pay it,
+  because it leans on the watermark row surviving a WAL round-trip to order things. (2) The branch's
+  <code class="m">deliverSnapshot()</code> is strictly sequential across tables and chunks, so table-level parallelism
+  available in Debezium (<code class="m">snapshot.max.threads</code>) is not present here.
+</div>
+
+<div class="foot">
+  Derived from: <code class="m">debezium/debezium@main</code> —
+  <code class="m">debezium-connector-common/src/main/java/io/debezium/pipeline/</code> and
+  <code class="m">debezium-connector-postgres/src/main/java/io/debezium/connector/postgresql/</code>.
+  Branch: <code class="m">build/online-staging-core-20261113</code> —
+  <code class="m">pq/snapshot/online/</code>, <code class="m">pq/replication/online*.go</code>, <code class="m">online_connector.go</code>.
+</div>
+
+</div>
+</body>
+</html>

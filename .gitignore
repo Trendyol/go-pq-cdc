@@ -5,3 +5,4 @@ vendor
 go.work
 go.work.sum
 integration_test/testdata/tmp/
+/example/replica-discovery-dns/replica-discovery-dns

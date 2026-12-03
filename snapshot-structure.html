@@ -1,0 +1,524 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Structure — snapshot + CDC, Debezium vs go-pq-cdc online</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --panel2:#1d2129; --line:#2b303b;
+    --ink:#e6e9ef; --dim:#98a0b0; --faint:#6b7386;
+    --snap:#d99b3c; --snap-bg:#2a2113; --snap-line:#4a3a1c;
+    --stream:#4a9eff; --stream-bg:#121e2e; --stream-line:#1d3350;
+    --meta:#a878e0; --meta-bg:#1e1629; --meta-line:#34254a;
+    --gap:#e2574c; --gap-bg:#2b1614;
+    --ok:#3fbf8f; --ok-bg:#12241d; --ok-line:#1d4034;
+    --dbz:#7c8cff; --gopq:#3fbf8f;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;padding:40px 28px 90px;background:var(--bg);color:var(--ink);
+    font:14px/1.6 ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif}
+  .wrap{max-width:1240px;margin:0 auto}
+  h1{font-size:24px;font-weight:650;letter-spacing:-.2px;margin:0 0 6px}
+  h2{font-size:17px;font-weight:600;margin:56px 0 4px;letter-spacing:-.1px}
+  h2 .tag{font:11px/1 ui-monospace,monospace;color:var(--faint);letter-spacing:.06em;margin-left:10px;vertical-align:2px}
+  h3{font-size:12px;font-weight:600;color:var(--dim);margin:26px 0 10px;text-transform:uppercase;letter-spacing:.09em}
+  p{margin:10px 0;color:var(--dim);max-width:78ch}
+  p.lead{color:var(--ink);font-size:15px}
+  code,.m{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
+  .m{color:#c8cfdd}
+  .sub{color:var(--faint);font-size:12px}
+
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px 20px;margin:16px 0}
+  .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  .grid2>*{min-width:0}
+  @media(max-width:900px){.grid2{grid-template-columns:1fr}}
+
+  .who{font:11px/1 ui-monospace,monospace;padding:4px 8px;border-radius:5px;letter-spacing:.03em;display:inline-block}
+  .who.dbz{background:#1b1e33;color:var(--dbz);border:1px solid #2c3260}
+  .who.gopq{background:#12241d;color:var(--gopq);border:1px solid #1f4a3a}
+
+  /* ── file tree ── */
+  .tree{font:12px/1.75 ui-monospace,SFMono-Regular,Menlo,monospace}
+  .tree .n{position:relative;padding-left:16px;border-left:1px solid #242935;margin-left:6px}
+  .tree>.n{padding-left:0;border-left:0;margin-left:0}
+  .tree .n>span{display:inline-block}
+  .tree .dir{color:#8b94a8}
+  .tree .f{color:#c8cfdd}
+  .tree .ann{color:var(--faint);font-family:ui-sans-serif,system-ui,sans-serif;font-size:11.5px;margin-left:9px}
+  .tree .key{color:var(--snap)}
+  .tree .key2{color:var(--stream)}
+  .tree .key3{color:var(--meta)}
+
+  /* ── generic box ── */
+  .box{border-radius:9px;padding:11px 13px;border:1px solid var(--line);background:var(--panel2)}
+  .box .t{font:12.5px/1.4 ui-monospace,monospace;font-weight:600;margin-bottom:4px}
+  .box .d{font-size:12px;color:var(--dim);line-height:1.5}
+  .box.snap{background:var(--snap-bg);border-color:var(--snap-line)} .box.snap .t{color:var(--snap)}
+  .box.stream{background:var(--stream-bg);border-color:var(--stream-line)} .box.stream .t{color:var(--stream)}
+  .box.meta{background:var(--meta-bg);border-color:var(--meta-line)} .box.meta .t{color:var(--meta)}
+  .box.ok{background:var(--ok-bg);border-color:var(--ok-line)} .box.ok .t{color:var(--ok)}
+
+  .down{display:flex;align-items:center;gap:9px;padding:4px 0 4px 18px;color:var(--faint);font-size:11.5px}
+  .down:before{content:"";width:2px;height:14px;background:var(--line);margin-left:-1px}
+  .across{display:flex;align-items:center;gap:9px;padding:6px 0;color:var(--faint);font-size:11.5px}
+
+  /* ── hierarchy ── */
+  .hier{font:12px/1.5 ui-monospace,monospace}
+  .hier .lvl{padding-left:18px;border-left:1px solid #242935;margin-left:8px}
+  .hier .lvl:last-child{border-left-color:transparent}
+  .hier .item{padding:5px 0}
+  .hier .item b{color:#dfe4ee;font-weight:600}
+  .hier .item span{color:var(--faint);font-family:ui-sans-serif,system-ui,sans-serif;font-size:11.5px;display:block;padding-left:2px}
+  .hier .itf{border:1px dashed #3a4252;border-radius:6px;padding:5px 9px;display:inline-block;color:#9aa4b8}
+
+  /* ── entity diagram ── */
+  .ent{border:1px solid var(--meta-line);border-radius:9px;overflow:hidden;background:var(--meta-bg)}
+  .ent h4{margin:0;padding:8px 12px;background:#241a33;border-bottom:1px solid var(--meta-line);
+    font:12px/1.3 ui-monospace,monospace;color:var(--meta);font-weight:600}
+  .ent ul{margin:0;padding:8px 12px;list-style:none;font:11.5px/1.65 ui-monospace,monospace;color:#a9b1c3}
+  .ent li .k{color:#dfe4ee}
+  .ent li .ty{color:#6b7386}
+  .ent li.pk .k:after{content:" PK";color:var(--snap);font-size:9.5px;letter-spacing:.05em}
+  .ent li.fk .k:after{content:" FK";color:var(--stream);font-size:9.5px;letter-spacing:.05em}
+
+  .rel{display:flex;align-items:center;justify-content:center;gap:8px;padding:8px 0;
+    font:11px/1.4 ui-monospace,monospace;color:var(--faint)}
+  .rel .to{color:var(--meta)}
+
+  /* ── state machine ── */
+  .states{display:flex;flex-wrap:wrap;align-items:center;gap:0;margin:14px 0 6px}
+  .st{padding:7px 13px;border-radius:20px;border:1px solid var(--line);background:var(--panel2);
+      font:11.5px/1 ui-monospace,monospace;color:#c8cfdd;white-space:nowrap}
+  .st.a{border-color:var(--snap-line);background:var(--snap-bg);color:var(--snap)}
+  .st.b{border-color:var(--stream-line);background:var(--stream-bg);color:var(--stream)}
+  .st.c{border-color:var(--ok-line);background:var(--ok-bg);color:var(--ok)}
+  .st.d{border-color:#4a2420;background:var(--gap-bg);color:var(--gap)}
+  .ar{padding:0 7px;color:#4a5265;font-size:13px}
+  .ar .cap{display:block;font:9.5px/1 ui-monospace,monospace;color:var(--faint);text-align:center;margin-top:3px}
+
+  /* ── sequence ladder ── */
+  .seq{border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:14px 0}
+  .seq .row{display:grid;grid-template-columns:132px 1fr;gap:0;border-bottom:1px solid #22262f}
+  .seq .row:last-child{border-bottom:0}
+  .seq .row:nth-child(odd){background:#151920}
+  .seq .actor{font:11px/1.4 ui-monospace,monospace;color:#8b94a8;padding:8px 12px;border-right:1px solid #22262f;
+    display:flex;align-items:center}
+  .seq .actor.snap{color:var(--snap)} .seq .actor.stream{color:var(--stream)}
+  .seq .actor.meta{color:var(--meta)} .seq .actor.ok{color:var(--ok)}
+  .seq .act{padding:8px 14px;font:11.5px/1.55 ui-monospace,monospace;color:#c8cfdd}
+  .seq .act em{font-style:normal;color:var(--faint);font-family:ui-sans-serif,system-ui,sans-serif;font-size:11.5px}
+  .seq .act .arrow{color:#4a5265;padding:0 6px}
+
+  /* ── concurrency ── */
+  .conc{display:grid;grid-template-columns:1fr 84px 1fr;gap:0;align-items:stretch}
+  .gor{background:var(--panel2);border:1px solid var(--line);border-radius:10px;padding:13px 15px}
+  .gor h5{margin:0 0 7px;font:11px/1 ui-monospace,monospace;letter-spacing:.06em;color:var(--faint);
+    text-transform:uppercase;font-weight:600}
+  .gor .code{font:11.5px/1.7 ui-monospace,monospace;color:#a9b1c3;white-space:pre;overflow-x:auto}
+  .gor .code .cw{color:var(--stream)} .gor .code .cg{color:var(--ok)} .gor .code .cy{color:var(--faint)}
+  .chan{display:flex;flex-direction:column;justify-content:center;align-items:center;gap:6px;padding:0 6px}
+  .chan .lbl{font:9.5px/1.3 ui-monospace,monospace;color:var(--faint);text-align:center;writing-mode:vertical-rl}
+  .chan .pipe{width:3px;flex:1;background:linear-gradient(#4a9eff,#3fbf8f);border-radius:2px;min-height:60px}
+
+  .note{border-left:2px solid var(--snap);padding:2px 0 2px 14px;margin:16px 0;color:var(--dim);font-size:13px}
+  .note b{color:var(--ink)}
+  .note.warn{border-left-color:var(--gap)}
+  .foot{margin-top:64px;padding-top:18px;border-top:1px solid var(--line);color:var(--faint);font-size:11.5px}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>Structure</h1>
+<p class="lead">How the two snapshot implementations are actually arranged: modules, class hierarchies, owned types, database schema, window states, and threading.</p>
+
+<!-- ═══════════════════════════════════════════════════════ -->
+<h2>1 · Where the code lives <span class="tag">module topology</span></h2>
+
+<div class="grid2">
+
+  <div class="panel">
+    <span class="who dbz">debezium</span>
+    <div class="tree" style="margin-top:12px">
+      <div class="n"><span class="dir">debezium-connector-common/</span>
+        <div class="n"><span class="dir">src/main/java/io/debezium/</span>
+          <div class="n"><span class="dir">pipeline/</span>
+            <div class="n"><span class="f key2">ChangeEventSourceCoordinator.java</span><span class="ann">phase owner</span></div>
+            <div class="n"><span class="f key2">EventDispatcher.java</span><span class="ann">fan-out + hooks</span></div>
+            <div class="n"><span class="dir">source/snapshot/incremental/</span>
+              <div class="n"><span class="f key">AbstractIncrementalSnapshotChangeEventSource.java</span></div>
+              <div class="n"><span class="f key">SignalBasedIncrementalSnapshot…java</span></div>
+              <div class="n"><span class="f key3">*IncrementalSnapshotContext.java</span><span class="ann">durable window</span></div>
+              <div class="n"><span class="f">*ChunkQueryBuilder.java</span><span class="ann">×4 impls</span></div>
+              <div class="n"><span class="f">*WindowCloser.java</span><span class="ann">insert / delete</span></div>
+            </div>
+          </div>
+          <div class="n"><span class="dir">relational/</span>
+            <div class="n"><span class="f key">RelationalSnapshotChangeEventSource.java</span><span class="ann">passive</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="tree" style="margin-top:10px">
+      <div class="n"><span class="dir">debezium-connector-postgres/</span>
+        <div class="n"><span class="dir">…/connector/postgresql/</span>
+          <div class="n"><span class="f">PostgresChangeEventSourceFactory.java</span><span class="ann">3-source switchboard</span></div>
+          <div class="n"><span class="f key">PostgresSnapshotChangeEventSource.java</span></div>
+          <div class="n"><span class="f key2">PostgresStreamingChangeEventSource.java</span><span class="ann">the only CDC loop</span></div>
+          <div class="n"><span class="f key">PostgresSignalBasedIncremental…Source.java</span><span class="ann">60 lines</span></div>
+          <div class="n"><span class="f key">PostgresReadOnlyIncremental…Source.java</span></div>
+        </div>
+      </div>
+    </div>
+    <p class="sub" style="margin-top:12px">Pipeline lives in <code class="m">connector-common</code>, not <code class="m">core</code>. The Postgres subclasses are thin — <code class="m">PostgresSignalBased…</code> only overrides <code class="m">refreshTableSchema()</code>.</p>
+  </div>
+
+  <div class="panel">
+    <span class="who gopq">go-pq-cdc online branch</span>
+    <div class="tree" style="margin-top:12px">
+      <div class="n"><span class="dir">/ (package cdc)</span>
+        <div class="n"><span class="f key2">online_connector.go</span><span class="ann">459 L · public API</span></div>
+        <div class="n"><span class="f">online_connector_adapter.go</span><span class="ann">Connector iface</span></div>
+        <div class="n"><span class="f">online_observability.go</span><span class="ann">prometheus</span></div>
+        <div class="n"><span class="f">connector_factory.go</span><span class="ann">strategy switch</span></div>
+      </div>
+      <div class="n"><span class="dir">pq/replication/</span>
+        <div class="n"><span class="f key2">online.go</span><span class="ann">630 L · OnlineReader</span></div>
+        <div class="n"><span class="f key2">online_decode.go</span><span class="ann">362 L · assembler</span></div>
+        <div class="n"><span class="f key2">online_visibility.go</span><span class="ann">the gate</span></div>
+      </div>
+      <div class="n"><span class="dir">pq/snapshot/online/</span>
+        <div class="n"><span class="f key">coordinator.go</span><span class="ann">459 L · state machine</span></div>
+        <div class="n"><span class="f key">reader.go</span><span class="ann">111 L · ReadPage</span></div>
+        <div class="n"><span class="f key">window.go</span><span class="ann">46 L · ReadWindow</span></div>
+        <div class="n"><span class="f key3">store.go</span><span class="ann">674 L · durable state</span></div>
+        <div class="n"><span class="f key3">metadata.go</span><span class="ann">244 L · DDL + types</span></div>
+        <div class="n"><span class="f">control.go</span><span class="ann">marker decode</span></div>
+        <div class="n"><span class="f">event.go</span><span class="ann">Event + IDs</span></div>
+        <div class="n"><span class="f">schema.go</span><span class="ann">admission</span></div>
+        <div class="n"><span class="f">recovery.go</span><span class="ann">slot identity</span></div>
+        <div class="n"><span class="f">observation.go</span><span class="ann">stats</span></div>
+        <div class="n"><span class="f">cleanup.go</span><span class="ann">26 L</span></div>
+      </div>
+      <div class="n"><span class="dir">pq/slot/</span>
+        <div class="n"><span class="f">operation.go</span><span class="ann">beginOperation gate</span></div>
+      </div>
+    </div>
+    <p class="sub" style="margin-top:12px">No inheritance — Go composition. <code class="m">Coordinator</code> is the only type that touches SQL, merge, and the handler. <code class="m">Store</code> is the only type that writes metadata.</p>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════ -->
+<h2>2 · Class hierarchies <span class="tag">debezium</span></h2>
+<p>Four parallel hierarchies, each with a connector-specific leaf. This is how one implementation serves MySQL, Postgres, Oracle, SQL Server, MongoDB.</p>
+
+<div class="grid2">
+  <div class="panel">
+    <h3 style="margin-top:0">snapshot source</h3>
+    <div class="hier">
+      <div class="item"><span class="itf">IncrementalSnapshotChangeEventSource&lt;P,T&gt;</span><span>interface</span></div>
+      <div class="lvl">
+        <div class="item"><b>AbstractIncrementalSnapshotChangeEventSource</b><span>993 L · readChunk(), closeWindow(), deduplicateWindow()</span></div>
+        <div class="lvl">
+          <div class="item"><b>SignalBasedIncrementalSnapshotChangeEventSource</b><span>191 L · emitWindowOpen/Close via signal table</span></div>
+          <div class="lvl">
+            <div class="item"><b>PostgresSignalBasedIncremental…Source</b><span>60 L · refreshTableSchema() only</span></div>
+          </div>
+        </div>
+        <div class="lvl">
+          <div class="item"><b>PostgresReadOnlyIncremental…Source</b><span>MySQL GTID / read-only flavour</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3 style="margin-top:0">context (durable window state)</h3>
+    <div class="hier">
+      <div class="item"><span class="itf">IncrementalSnapshotContext&lt;T&gt;</span><span>interface · snapshotRunning(), deduplicationNeeded()</span></div>
+      <div class="lvl">
+        <div class="item"><b>AbstractIncrementalSnapshotContext</b><span>537 L · window, chunk position, maximumKey</span></div>
+        <div class="lvl">
+          <div class="item"><b>SignalBasedIncrementalSnapshotContext</b><span>adds correlationId, chunk id</span></div>
+        </div>
+      </div>
+    </div>
+    <p class="sub" style="margin-top:14px">Serialised into the offset — that is the entire restart mechanism. No metadata tables.</p>
+  </div>
+
+  <div class="panel">
+    <h3 style="margin-top:0">chunk query builder</h3>
+    <div class="hier">
+      <div class="item"><span class="itf">ChunkQueryBuilder&lt;T&gt;</span></div>
+      <div class="lvl">
+        <div class="item"><b>AbstractChunkQueryBuilder</b><span>keyset pagination, max-key probe, count</span></div>
+        <div class="lvl">
+          <div class="item"><b>DefaultChunkQueryBuilder</b><span>single-column key</span></div>
+          <div class="item"><b>RowValueConstructorChunkQueryBuilder</b><span>composite key via (a,b) &gt; (x,y)</span></div>
+          <div class="item"><b>PhysicalRowIdentifierChunkQueryBuilder</b><span>no-PK tables</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h3 style="margin-top:0">watermark closer</h3>
+    <div class="hier">
+      <div class="item"><span class="itf">WatermarkWindowCloser</span></div>
+      <div class="lvl">
+        <div class="item"><b>InsertWindowCloser</b><span>INSERT row per watermark (default)</span></div>
+        <div class="item"><b>DeleteWindowCloser</b><span>DELETE-based, for append-only tables</span></div>
+      </div>
+    </div>
+    <p class="sub" style="margin-top:14px">Postgres uses <code class="m">InsertWindowCloser</code> — every chunk writes two rows into the signal table.</p>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════ -->
+<h2>3 · Type ownership <span class="tag">go-pq-cdc branch</span></h2>
+<p>Flat package, explicit ownership. Arrows mean "holds a pointer / is the sole writer of".</p>
+
+<div class="panel">
+  <div class="box stream" style="max-width:430px;margin:0 auto">
+    <div class="t">Coordinator</div>
+    <div class="d">sole owner of SQL reads, window merge, and the handler call. Nothing else may write metadata or drive the window.</div>
+  </div>
+  <div class="down">owns</div>
+
+  <div class="grid2" style="gap:12px">
+    <div class="box meta">
+      <div class="t">*Store</div>
+      <div class="d">only writer of <span class="m">cdc_online.*</span>. Non-reconnecting: any error fails the store's <span class="m">Done()</span> channel.</div>
+    </div>
+    <div class="box stream">
+      <div class="t">*replication.OnlineReader</div>
+      <div class="d">WAL I/O + <span class="m">onlineVisibilityGate</span>. Independently managed; <span class="m">Next()</span> blocks until visibility.</div>
+    </div>
+    <div class="box snap">
+      <div class="t">*pgx.Conn SQL</div>
+      <div class="d">bounded reads + watermark emit. Separate from the replication connection.</div>
+    </div>
+    <div class="box">
+      <div class="t">Handler func(ctx, Event) error</div>
+      <div class="d">the sink. Synchronous, durable-completion contract.</div>
+    </div>
+    <div class="box meta">
+      <div class="t">Job</div>
+      <div class="d">identity: slot_binding, system_id, timeline, generation, config_fingerprint.</div>
+    </div>
+    <div class="box meta">
+      <div class="t">[]TableSchema</div>
+      <div class="d">frozen at admission; re-validated every envelope. Fingerprints gate drift.</div>
+    </div>
+  </div>
+
+  <div class="down">window-local types</div>
+  <div class="grid2" style="gap:12px">
+    <div class="box snap">
+      <div class="t">ReadWindow</div>
+      <div class="d"><span class="m">rows []SelectedRow</span> · <span class="m">Conflict(table,key)</span> drops a row · <span class="m">Reads()</span> emits surviving READs</div>
+    </div>
+    <div class="box snap">
+      <div class="t">Window / Marker / TableProgress</div>
+      <div class="d">mirror rows of <span class="m">windows</span>, <span class="m">watermarks</span>, <span class="m">table_progress</span></div>
+    </div>
+    <div class="box">
+      <div class="t">Event / OrderToken</div>
+      <div class="d"><span class="m">(EndLSN, phase, ordinal)</span> — the sink's ordering key</div>
+    </div>
+    <div class="box">
+      <div class="t">OnlineCommittedEnvelope</div>
+      <div class="d">one committed txn: <span class="m">Changes []OnlineChange</span> + <span class="m">EndLSN</span> + <span class="m">XID</span></div>
+    </div>
+  </div>
+</div>
+
+<!-- ═══════════════════════════════════════════════════════ -->
+<h2>4 · Durable schema <span class="tag">cdc_online — the branch's ordering token</span></h2>
+<p>Four tables. This is the structural answer to Debezium's signal table: state is a normalised relational model, not an offset blob.</p>
+
+<div class="grid2">
+  <div>
+    <div class="ent">
+      <h4>cdc_online.jobs</h4>
+      <ul>
+        <li class="pk"><span class="k">job_id</span> <span class="ty">uuid</span></li>
+        <li><span class="k">connector_id</span> <span class="ty">uuid UNIQUE</span></li>
+        <li><span class="k">slot_name</span> <span class="ty">text UNIQUE</span></li>
+        <li><span class="k">slot_binding</span> <span class="ty">uuid UNIQUE</span></li>
+        <li><span class="k">system_id</span> <span class="ty">text</span></li>
+        <li><span class="k">database_name</span> <span class="ty">text</span></li>
+        <li><span class="k">timeline</span> <span class="ty">int CHECK &gt;0</span></li>
+        <li><span class="k">generation</span> <span class="ty">bigint CHECK &gt;0</span></li>
+        <li><span class="k">config_fingerprint</span> <span class="ty">text</span></li>
+        <li><span class="k">status</span> <span class="ty">active | snapshot_complete</span></li>
+        <li><span class="k">source_lsn</span> <span class="ty">pg_lsn</span></li>
+      </ul>
+    </div>
+    <div class="rel">1 ──────▶ <span class="to">table_progress</span> (1 per table)</div>
+    <div class="ent">
+      <h4>cdc_online.table_progress</h4>
+      <ul>
+        <li class="pk"><span class="k">(job_id, schema, table)</span></li>
+        <li><span class="k">schema_fingerprint</span> <span class="ty">text</span></li>
+        <li><span class="k">key_fingerprint</span> <span class="ty">text</span></li>
+        <li><span class="k">upper_key</span> <span class="ty">bigint</span></li>
+        <li><span class="k">cursor_key</span> <span class="ty">bigint ≤ upper</span></li>
+        <li><span class="k">complete</span> <span class="ty">bool</span></li>
+      </ul>
+    </div>
+  </div>
+
+  <div>
+    <div class="ent">
+      <h4>cdc_online.windows</h4>
+      <ul>
+        <li class="pk"><span class="k">attempt_id</span> <span class="ty">uuid</span></li>
+        <li class="fk"><span class="k">(job_id, schema, table)</span></li>
+        <li><span class="k">generation</span> <span class="ty">bigint</span></li>
+        <li><span class="k">previous_cursor / last_key</span> <span class="ty">bigint</span></li>
+        <li><span class="k">low_id / high_id</span> <span class="ty">uuid UNIQUE</span></li>
+        <li><span class="k">low_end / high_end</span> <span class="ty">pg_lsn</span></li>
+        <li><span class="k">status</span> <span class="ty">registered|low|high|completed|abandoned</span></li>
+        <li><em style="color:#6b7386">CHECK high_end &gt; low_end</em></li>
+        <li><em style="color:#6b7386">UNIQUE one window WHERE status IN (registered,low,high)</em></li>
+      </ul>
+    </div>
+    <div class="rel">window ──emits──▶ <span class="to">watermarks</span></div>
+    <div class="ent">
+      <h4>cdc_online.watermarks <span style="color:#6b7386;font-weight:400">REPLICA IDENTITY FULL</span></h4>
+      <ul>
+        <li class="pk"><span class="k">connector_id</span> <span class="ty">uuid</span></li>
+        <li><span class="k">job_id / generation / attempt_id</span></li>
+        <li><span class="k">phase</span> <span class="ty">LOW | HIGH | HEARTBEAT</span></li>
+        <li><span class="k">marker_id</span> <span class="ty">uuid</span></li>
+        <li><em style="color:#6b7386">CHECK (phase='HEARTBEAT') = (attempt_id IS NULL)</em></li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<p class="sub">Two structural constraints carry most of the safety: <b>one active window per job</b> (partial unique index) and <b>high_end &gt; low_end</b>. Both are enforced by Postgres, not by Go.</p>
+
+<!-- ═══════════════════════════════════════════════════════ -->
+<h2>5 · Window state machine <span class="tag">branch</span></h2>
+<p>Each state is a committed row status. Recovery reads the status, not a replay position.</p>
+
+<div class="states">
+  <span class="st">absent</span><span class="ar">→<span class="cap">RegisterAttempt</span></span>
+  <span class="st a">registered</span><span class="ar">→<span class="cap">RecordLOW</span></span>
+  <span class="st a">low</span><span class="ar">→<span class="cap">RecordHIGH</span></span>
+  <span class="st b">high</span><span class="ar">→<span class="cap">CompleteAttempt</span></span>
+  <span class="st c">completed</span>
+</div>
+<div class="states">
+  <span class="st a">registered / low</span><span class="ar">→<span class="cap">AbandonAttempt</span></span>
+  <span class="st d">abandoned</span>
+  <span style="width:34px"></span>
+  <span class="st b">high</span><span class="ar">→<span class="cap">readWindow fails later</span></span>
+  <span class="st d">abandoned</span>
+</div>
+
+<div class="panel" style="margin-top:18px">
+  <div class="seq">
+    <div class="row"><div class="actor meta">Store → windows</div><div class="act">status = <b>registered</b> <em>· low_id + high_id pre-allocated, so the markers are known before they are written</em></div></div>
+    <div class="row"><div class="actor snap">Coordinator</div><div class="act">EmitLOW → through(low) <em>· pulls CDC until the LOW marker returns</em></div></div>
+    <div class="row"><div class="actor meta">Store → windows</div><div class="act">status = <b>low</b>, low_end = observed LSN <em>· then ack(low) — unresolved window holds ACK here</em></div></div>
+    <div class="row"><div class="actor snap">Coordinator + SQL</div><div class="act">ReadPage() keyset SELECT <em>· dispatch frozen from visible LOW to committed HIGH</em></div></div>
+    <div class="row"><div class="actor snap">Coordinator</div><div class="act">EmitHIGH → through(high, w) <em>· conflicts dropped via w.Conflict while waiting</em></div></div>
+    <div class="row"><div class="actor meta">Store → windows</div><div class="act">status = <b>high</b>, high_end = observed LSN, last_key = cursor</div></div>
+    <div class="row"><div class="actor ok">Coordinator → sink</div><div class="act">deliver w.Reads(...) <em>· surviving rows only</em></div></div>
+    <div class="row"><div class="actor meta">Store → windows</div><div class="act">status = <b>completed</b> (or <b>abandoned</b>) · table_progress.cursor_key advanced</div></div>
+    <div class="row"><div class="actor ok">Coordinator</div><div class="act">ack(high) <em>· safe ACK only now</em></div></div>
+  </div>
+</div>
+
+<div class="note warn">
+  <b>Why <code class="m">status='high'</code> but not <code class="m">'completed'</code> matters.</b> A crash between those two states means: HIGH was observed and recorded, but the READs were not delivered. Recovery cannot tell whether the handler saw them, so the window must be resolved by original identity (<code class="m">GetAttempt</code> → compare <code class="m">HighEnd</code>) and never by blindly replaying. That is the <code class="m">completeWindow()</code> fallback path.
+</div>
+
+<!-- ═══════════════════════════════════════════════════════ -->
+<h2>6 · Concurrency model <span class="tag">branch — two goroutines, one handshake</span></h2>
+
+<div class="panel">
+  <div class="conc">
+    <div class="gor">
+      <h5>goroutine A — reader</h5>
+      <div class="code"><span class="cy">for</span> {
+  <span class="cy">select</span> {
+  <span class="cy">case</span> &lt;-c.request:
+  <span class="cy">case</span> &lt;-run.Done(): <span class="cy">return</span>
+  }
+  env := <span class="cw">Reader.Next(run)</span>
+  <span class="cw">c.incoming</span> &lt;- env
+}</div>
+      <div class="d" style="margin-top:9px;font-size:11.5px;color:var(--faint)">Blocking. Owns WAL socket + visibility gate. Never touches SQL or the handler.</div>
+    </div>
+
+    <div class="chan">
+      <div class="lbl">request ▸</div>
+      <div class="pipe"></div>
+      <div class="lbl">◂ incoming</div>
+    </div>
+
+    <div class="gor">
+      <h5>goroutine B — coordinator</h5>
+      <div class="code"><span class="cg">deliverSnapshot(run)</span>
+  <span class="cy">for</span> table {
+    <span class="cy">for</span> !complete {
+      <span class="cg">window(run, p)</span>
+    }
+  }
+<span class="cg">runCDC(run)</span>
+  <span class="cy">select</span> {
+  <span class="cy">case</span> env := &lt;-c.incoming:
+  <span class="cy">case</span> &lt;-heartbeat.C:
+  <span class="cy">case</span> &lt;-checkpoint.C:
+  }</div>
+      <div class="d" style="margin-top:9px;font-size:11.5px;color:var(--faint)">Sequential. Owns SQL, merge, handler. The only writer of durable state.</div>
+    </div>
+  </div>
+
+  <p class="sub" style="margin-top:16px">
+    <b>Structural consequence:</b> backpressure needs no queue policy. The reader cannot run ahead because it only produces on request. Contrast Debezium, where the stream pushes into <code class="m">EventDispatcher</code> and the window is a plain in-memory map with no bound.
+  </p>
+</div>
+
+<div class="note">
+  <b>The channel pair is the whole integration.</b> <code class="m">request chan struct{}</code> and <code class="m">incoming chan *OnlineCommittedEnvelope</code> — unbuffered. There is no third channel, no worker pool, and no row-payload outbox. That is why the code is ~450 lines where Debezium's is ~990 plus 4 subclasses.
+</div>
+
+<!-- ═══════════════════════════════════════════════════════ -->
+<h2>7 · Structural diff at a glance</h2>
+
+<div class="grid2">
+  <div class="panel">
+    <h3 style="margin-top:0"><span class="who dbz">debezium</span></h3>
+    <div class="box" style="margin-bottom:9px"><div class="t">4 hierarchies × N connectors</div><div class="d">source · context · query builder · window closer. Extension happens by subclassing.</div></div>
+    <div class="box" style="margin-bottom:9px"><div class="t">state = offset blob</div><div class="d">window + chunk position serialised into the Kafka Connect offset.</div></div>
+    <div class="box" style="margin-bottom:9px"><div class="t">integration = 1 dispatcher + 3 hooks</div><div class="d">push. Snapshot re-enters from the stream loop.</div></div>
+    <div class="box"><div class="t">ordering = signal table</div><div class="d">rows inserted by snapshot, read back as CDC.</div></div>
+  </div>
+
+  <div class="panel">
+    <h3 style="margin-top:0"><span class="who gopq">branch</span></h3>
+    <div class="box" style="margin-bottom:9px"><div class="t">0 hierarchies — flat package</div><div class="d">composition only. Extension happens by editing the coordinator.</div></div>
+    <div class="box" style="margin-bottom:9px"><div class="t">state = 4 normalised tables</div><div class="d">jobs · table_progress · windows · watermarks, with CHECK constraints carrying invariants.</div></div>
+    <div class="box" style="margin-bottom:9px"><div class="t">integration = 2 channels</div><div class="d">pull. Snapshot drives the reader synchronously.</div></div>
+    <div class="box"><div class="t">ordering = metadata + visibility gate</div><div class="d">out-of-band read, plus <span class="m">pg_current_snapshot()</span> per XID.</div></div>
+  </div>
+</div>
+
+<div class="note warn">
+  <b>Honest structural weakness of the branch:</b> a flat package with one 459-line coordinator means adding a second snapshot variant (say, per-table parallelism, or a blocking snapshot signal) requires editing the coordinator rather than adding a subclass. Debezium's hierarchy is more code but is open for extension. The branch is closed for extension but small enough to read in one sitting.
+</div>
+
+<div class="foot">
+  <code class="m">debezium/debezium@main</code> · <code class="m">debezium-connector-common/src/main/java/io/debezium/pipeline/source/snapshot/incremental/</code> ·
+  branch <code class="m">build/online-staging-core-20261113</code> · <code class="m">pq/snapshot/online/</code>, <code class="m">pq/replication/online*.go</code><br>
+  Schema quoted from <code class="m">online.MetadataMigrationV1</code>. Line counts are actual.
+</div>
+
+</div>
+</body>
+</html>

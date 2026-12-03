@@ -30,6 +30,17 @@ Both active modules enforce this minimum. CI reads the version from `go.mod`.
 
 To deliver committed changes during the scan, opt in to the [online initial snapshot strategy](docs/online-snapshot-v1.md) with `snapshot.strategy: online`. The default remains offline.
 
+## Destination Routing
+
+**Route each change to the right Kafka topic or Elasticsearch index.** Official sink connectors apply a static table mapping, then let your **handler** override the destination per row (for example by column value).
+
+✨ **Key Highlights:**
+- **Handler-driven**: Set `Topic` on Kafka messages or `IndexName` on Elasticsearch actions in Go.
+- **Safe fallback**: Empty override uses `tableTopicMapping` / `tableIndexMapping`.
+- **Official sinks**: Supported in [go-pq-cdc-kafka](https://github.com/Trendyol/go-pq-cdc-kafka) and [go-pq-cdc-elasticsearch](https://github.com/Trendyol/go-pq-cdc-elasticsearch).
+
+📚 **[Read Full Documentation](docs/DESTINATION_ROUTING.md)** for resolution order, examples, and limits.
+
 ### Contents
 
 - [go-pq-cdc   ](#go-pq-cdc---)
@@ -53,6 +64,7 @@ To deliver committed changes during the scan, opt in to the [online initial snap
 		- [Grafana Dashboard](#grafana-dashboard)
 		- [Compatibility](#compatibility)
 		- [Breaking Changes](#breaking-changes)
+	- [Destination Routing](#destination-routing)
 
 ### Why?
 
@@ -143,6 +155,8 @@ func Handler(ctx *replication.ListenerContext) {
 		slog.Info("update message received", "new", msg.NewDecoded, "old", msg.OldDecoded)
 	case *format.Truncate:
 		slog.Info("truncate message received", "relations", msg.RelationOIDs, "cascade", msg.Cascade, "restartIdentity", msg.RestartIdentity)
+	case *format.LogicalDecodingMessage:
+		slog.Info("logical message received", "prefix", msg.Prefix, "content", string(msg.Content), "lsn", msg.LSN)
 	}
 
 	if err := ctx.Ack(); err != nil {
@@ -228,18 +242,27 @@ This setup ensures continuous data synchronization and minimal downtime in captu
 PostgreSQL does not send TOASTed column values during an update unless the TOASTed column itself is modified.
 For example, if only a small field changes, large columns such as TEXT, JSONB, or BYTEA are sent as TOAST placeholders instead of real values.
 
-To guarantee that UPDATE messages include full, correct data, go-pq-cdc automatically merges old and new tuples, restoring any missing TOASTed fields:
+Unchanged TOASTed columns are restored from the old tuple only when it actually carries their values (see the paragraph below the snippet):
 
 ```go
-if m.OldTupleData != nil {
-    for i, col := range m.NewTupleData.Columns {
-        // Toasted columns are not sent unless the column itself changed
-        if col.DataType == tuple.DataTypeToast {
-            m.NewTupleData.Columns[i] = m.OldTupleData.Columns[i]
-        }
+// Unchanged TOAST columns ('u') are filled from the old tuple only when it carries real values
+// for them: 'O' (REPLICA IDENTITY FULL) or a key column. A 'K' tuple's non-key columns are 'n'
+// placeholders, which must not be copied. Anything still 'u' is listed in UnchangedToastColumns.
+for i, col := range msg.NewTupleData.Columns {
+    if col.DataType != tuple.DataTypeToast || i >= len(rel.Columns) {
+        continue
+    }
+    if msg.OldTupleData != nil && i < len(msg.OldTupleData.Columns) &&
+        (msg.OldTupleType == format.UpdateTupleTypeOld || rel.Columns[i].Flags&1 == 1) {
+        msg.NewTupleData.Columns[i] = msg.OldTupleData.Columns[i]
+    }
+    if msg.NewTupleData.Columns[i].DataType == tuple.DataTypeToast {
+        msg.UnchangedToastColumns = append(msg.UnchangedToastColumns, rel.Columns[i].Name)
     }
 }
 ```
+
+Unchanged TOAST columns are restored from the old tuple only when it carries real values for them: a full old tuple (`O`, `REPLICA IDENTITY FULL`) or a key column. With `REPLICA IDENTITY DEFAULT`, a `K` old tuple holds `n` placeholders for non-key columns, which are never copied. Any unchanged TOAST column that cannot be restored is omitted from `NewDecoded` and listed by name in `Update.UnchangedToastColumns`, so a consumer can tell "not sent" apart from "set to NULL".
 
 ### Heartbeat-based WAL Protection
 
@@ -248,22 +271,35 @@ In low-traffic databases, this can cause **WAL bloat** when other databases on t
 traffic while the CDC database itself remains mostly idle. In this situation the replication slot's `restart_lsn` and
 `confirmed_flush_lsn` may lag far behind `pg_current_wal_lsn()`, preventing WAL segments from being recycled.
 
+Even without heartbeat, an idle slot advances: when nothing is in flight (no open transaction, nothing buffered, and
+every message delivered to the listener acked), go-pq-cdc confirms the WAL end position carried by the walsender's
+keepalive messages, the way PostgreSQL's own subscriber does. The integration suite covers this on PostgreSQL 15, 16
+and 17. It only works if the listener acks every message it is given, including `Relation`, `Truncate` and logical
+decoding messages, not just inserts, updates and deletes: a listener that skips any of them, or acks only the last
+message of a batch, keeps the stream busy and the slot never advances this way. Heartbeat is still recommended for
+end-to-end liveness. It also works for listeners that skip `Relation` messages or ack only the last message of a
+batch, and on server versions where this has not been verified.
+
 go-pq-cdc provides a **table-based heartbeat mechanism** for this scenario.
 When `heartbeat.table.name` is configured, the connector:
 
 - Creates the heartbeat table automatically (if missing).
 - Ensures a single row exists.
 - Periodically runs an internal `UPDATE` to generate small committed WAL records.
-- Auto-acknowledges heartbeat events internally.
+- Auto-acknowledges heartbeat events internally. An `Ack` tells go-pq-cdc that its message and everything delivered
+  before it is durable; a heartbeat advances the slot only when the most recently delivered message is covered that
+  way (`Relation` messages need no ack of their own). A later `Ack` therefore releases earlier messages whether or not
+  they were acked individually.
 - Does not forward heartbeat events to your listener.
 
 Each heartbeat:
 
 - Produces a real transaction and COMMIT in the CDC database.
 - Is decoded and acknowledged by go-pq-cdc via the replication stream.
-- Advances the slot's `confirmed_flush_lsn` and, over time, `restart_lsn`, allowing PostgreSQL to safely recycle old WAL.
+- Advances the slot's `confirmed_flush_lsn` and, over time, `restart_lsn` under that condition, allowing PostgreSQL to
+  safely recycle old WAL.
 
-This makes WAL retention **predictable** even when application traffic on the CDC database is very low, while other
+While your listener keeps acking, this makes WAL retention **predictable** even when application traffic on the CDC database is very low, while other
 databases on the same instance are generating heavy write load.
 
 > **Heartbeat only cleans WAL when its writes flow through the replication slot.**
@@ -390,8 +426,10 @@ You can run [Replica Identity Nothing](./example/replica-identity-nothing) for a
 | `slot.name`                             |  string  |   yes    |    -    | Set the logical replication slot name                                                                 | Should be unique and descriptive. Quoted when sent to PostgreSQL.                                                            |
 | `slot.slotActivityCheckerInterval`      |   int    |    no    |  1000   | Set the slot activity check interval time in milliseconds                                             | Specify as an integer value in milliseconds (e.g., `1000` for 1 second).                                                                           |
 | `slot.infoTimeout`                      | duration | no | 5s | Bounds a slot-status query, admission wait and its single reconnect. | Negative values are rejected. Caller deadlines can shorten this limit. |
-| `slot.protoVersion`                     |   int    |    no    |    2    | `pgoutput` protocol version used in `START_REPLICATION`                                               | `1`: PostgreSQL 10+ compatibility, no streaming transaction protocol messages. `2`: PostgreSQL 14+, enables streaming/messages options.           |
+| `slot.protoVersion`                     |   int    | no       | 2       | `pgoutput` protocol version used in `START_REPLICATION`                                               | `1`: no streaming of in-progress transactions. Works on PostgreSQL 10+. `2`: PostgreSQL 14+, streaming of in-progress transactions. `messages` is requested on PostgreSQL 14+ unless `slot.logicalMessages` is `off`. |
+| `slot.logicalMessages`                  |  string  | no       | auto    | Logical decoding messages (`pg_logical_emit_message`), PostgreSQL 14+                                 | **auto:** request the option when the server supports it. **on:** require it; startup fails on PostgreSQL 10-13. **off:** never request it, so no message is ever delivered. See [Logical Decoding Messages](#logical-decoding-messages). |
 | `slot.failover`                         |   bool   |    no    |  false  | Create the slot with `FAILOVER true` (PostgreSQL 17+) so standbys running `sync_replication_slots` keep a synchronized copy; an existing slot is altered with `ALTER_REPLICATION_SLOT … (FAILOVER true)`. | Rejected with a clear error on older servers. Needs `synchronized_standby_slots` on the primary, see [Failover slots](#failover-slots-postgresql-17). |
+| `statusUpdateInterval`                  | duration |    no    |  10s    | How often the standby acknowledges the primary with a standby status update while WAL is flowing back-to-back. | Must stay well below the server's `wal_sender_timeout` (60s by default); not checked at startup. The 10s default matches `wal_receiver_status_interval`, the cadence Postgres expects from standbys. Set to `0` to disable the periodic update and reply only when PostgreSQL requests it. |
 | `snapshot.enabled`                      |   bool   |    no    |  false  | Enable initial snapshot feature                                                                       | When enabled, captures existing data before starting CDC.                                                                                          |
 | `snapshot.mode`                         |  string  |    no    |  never  | Snapshot mode: `initial`, `never`, or `snapshot_only`                                                 | **initial:** Take snapshot only if no previous snapshot exists, then start CDC. <br> **never:** Skip snapshot, start CDC immediately. <br> **snapshot_only:** Take snapshot and exit (no CDC, no replication slot required). |
 | `snapshot.chunkSize`                    |  int64   |    no    |  8000   | Number of rows per chunk during snapshot                                                              | Adjust based on table size. Larger chunks = fewer chunks but more memory per chunk.                                                               |
@@ -406,9 +444,13 @@ You can run [Replica Identity Nothing](./example/replica-identity-nothing) for a
 | `extensionSupport.enableTimescaleDB`    |   bool   |    no    |  false  | Enable support for TimescaleDB hypertables. Ensures proper handling of compressed chunks during replication. |                                                                                                                                                    |
 | `visibilityGuard.enabled`               |   bool   |    no    |  false  | Hold the first event of every transaction until the transaction is visible to new snapshots on the primary (closes the logical-decoding read-after-write window; see [Visibility Guard](#visibility-guard)). | Opens one extra regular connection to the same host as the replication connection. Heartbeat events bypass the gate.                                |
 | `visibilityGuard.failMode`              |  string  |    no    | closed  | What to do when a transaction is not visible within `timeout`                                          | **closed:** restart the stream; the event is redelivered from the confirmed LSN. **open:** log a warning, count it, dispatch anyway. Guard errors (replica, failover, connection loss) restart the stream in both modes. |
-| `visibilityGuard.timeout`               | duration |    no    |  10s    | Maximum time to wait per transaction                                                                   | Must be less than half of the server's `wal_sender_timeout` (checked at startup, skipped when it is `0`): keepalive replies stop while the gate blocks. |
+| `visibilityGuard.timeout`               | duration |    no    |  10s    | Maximum time to wait per transaction                                                                   | Must be less than half of the server's `wal_sender_timeout` (checked at startup, skipped when it is `0`). That bound matters when `statusUpdateInterval` is `0`: keepalive replies stop while the gate blocks. |
 | `visibilityGuard.pollInterval`          | duration |    no    |  5ms    | First poll interval; doubles up to 250ms with jitter                                                   |                                                                                                                                                    |
-| `visibilityGuard.replicas`              | []string |    no    |   []    | Standbys (`host:port`) that must have applied the transaction before its first event is dispatched (see [Visibility Guard](#visibility-guard)). | Requires `enabled: true`. Credentials and database come from the main config. Direct standby hosts only, never a pooled endpoint. Shares `timeout` and `failMode` with the primary check. |
+| `visibilityGuard.replicas`              | []string |    no    |   []    | Standbys (`host:port`) that must have applied the transaction before its first event is dispatched (see [Visibility Guard](#visibility-guard)). | Requires `enabled: true`. Credentials and database come from the main config. Direct standby hosts only, never a pooled endpoint. Shares `timeout` and `failMode` with the primary check. Must cover every region or cluster consumers read from. |
+| `visibilityGuard.discovery.dns.names` | []string |    no    |   -     | DNS names whose A and AAAA records are the standbys to gate, one name per region or cluster, for example `replica.<scope>.service.services.<region>.<domain>` (see [Replica discovery](#replica-discovery-dns)). | Requires `enabled: true`. Mutually exclusive with `replicas` and with the Go hook `ResolveReplicas`. At least one valid DNS name; no duplicates (case-insensitive, a trailing dot is ignored). An empty or failing answer fails the refresh. |
+| `visibilityGuard.discovery.dns.port` | int |    no    | `port` | PostgreSQL port combined with every address (a DNS record carries none). | Defaults to the main connection's `port`. 1-65535. |
+| `visibilityGuard.discovery.dns.nameserver` | string |    no    |   -     | Literal `ip:port` of a DNS server (for example a Consul agent's DNS port, usually 8600). Every query goes to it over TCP. | A host name is rejected. When unset the system resolver configuration is used and a warning is logged at startup. |
+| `visibilityGuard.discovery.dns.refreshInterval` | duration |    no    |  10s    | How long a discovered member list is trusted. A transaction is only released against a list younger than this; an older one is re-read first. | Must be greater than 0. `0` takes the default. |
 
 ### API
 
@@ -424,14 +466,13 @@ You can run [Replica Identity Nothing](./example/replica-identity-nothing) for a
 `go-pq-cdc` now supports both `pgoutput` protocol versions:
 
 - **`slot.protoVersion: 1`**
-  - Works with PostgreSQL 10+
   - Starts replication with `proto_version '1'`
-  - Does not request `messages 'true'` or `streaming 'true'`
-  - Best choice for older PostgreSQL versions or simpler CDC setups
+  - Does not request `streaming 'true'`, so in-progress transactions are not streamed
+  - On PostgreSQL 14 and newer, also requests `messages 'true'` unless `slot.logicalMessages` is `off`. PostgreSQL 10–13 do not receive that option, so those servers still start
 
 - **`slot.protoVersion: 2` (default)**
   - Requires PostgreSQL 14+
-  - Starts replication with `proto_version '2'`, `messages 'true'`, and `streaming 'true'`
+  - Starts replication with `proto_version '2'` and `streaming 'true'`, plus `messages 'true'` unless `slot.logicalMessages` is `off`
   - Supports streamed in-progress transactions (`STREAM START/STOP/COMMIT/ABORT`)
 
 Streaming behavior for `proto_version: 2`:
@@ -440,6 +481,22 @@ Streaming behavior for `proto_version: 2`:
 - Events are emitted only on `STREAM COMMIT`.
 - `STREAM ABORT` discards all buffered events for that transaction.
 - This prevents rolled-back streamed transactions from leaking to consumers.
+
+### Logical Decoding Messages
+
+`pg_logical_emit_message` writes a logical decoding message into the WAL, which `pgoutput` forwards as an `M` record. `go-pq-cdc` decodes it into `*format.LogicalDecodingMessage` and delivers it to the handler like any row change:
+
+| Field | Meaning |
+| --- | --- |
+| `Prefix` | the routing key given to `pg_logical_emit_message` |
+| `Content` | the payload bytes, unmodified |
+| `LSN` | the WAL position of the message itself, not a commit LSN |
+
+A message emitted **inside a transaction** arrives with that transaction at COMMIT, in row order, with `ctx.Xid` and `ctx.CommitLSN` set as they are for row changes. A message emitted **outside** a transaction arrives immediately and belongs to no transaction: `ctx.Xid` and `ctx.CommitLSN` are both `0`.
+
+A message that arrives while a streamed transaction is in flight is delivered immediately but cannot be acknowledged until that transaction resolves. Confirming the message's own position would promise the server that the transaction's earlier rows — still held in memory, not yet delivered — had been handled, and the server acts on that promise by refusing to resend them. The transaction's own end-of-transaction acknowledgement covers the message instead, so a message may be delivered twice if the process stops in the meantime. It is never skipped.
+
+Messages require PostgreSQL 14+. `slot.logicalMessages` defaults to `auto`, which requests them whenever the server supports the option; `off` never requests them, which is the only way to guarantee a handler never receives one; `on` requires them, so a PostgreSQL 10–13 server fails startup instead of omitting the option silently.
 
 ### Visibility Guard
 
@@ -457,7 +514,7 @@ events bypass the gate.
 visibilityGuard:
   enabled: true
   failMode: closed   # closed | open
-  timeout: 10s       # must be < wal_sender_timeout / 2; covers the primary and every replica below
+  timeout: 10s       # must be < wal_sender_timeout / 2 unless statusUpdateInterval is set; covers the primary and every replica below
   pollInterval: 5ms  # doubles up to 250ms, with jitter
   replicas:          # optional: standbys that must have applied the transaction before dispatch
     - standby1:5432
@@ -481,6 +538,85 @@ certified. A poll that passed on a replica certifies every lower `CommitLSN` for
 query (logged as `cached_age_ms`), so a busy stream costs about one poll per replica per second instead of one per
 transaction; a replica that is behind is still polled on every transaction until it passes. Design record:
 [docs/replica-guard-design.md](./docs/replica-guard-design.md).
+
+#### Replica discovery (DNS)
+
+A static `replicas` list has to be edited by hand whenever a standby is added, removed or promoted.
+`visibilityGuard.discovery.dns` reads the standbys from DNS names instead: one name per region or cluster whose A and
+AAAA records are the standbys your service registry reports as healthy, for example the Consul name
+`replica.<scope>.service.services.<region>.<domain>`. The guard looks every name up on each refresh and gates the
+addresses it gets, on `port` (default: the main connection's port).
+
+```yaml
+visibilityGuard:
+  enabled: true
+  discovery:
+    dns:
+      refreshInterval: 10s          # default; how long a member list is trusted before the next gated transaction re-reads it
+      port: 5432                    # default: the main connection's port
+      nameserver: 10.0.0.1:8600     # optional literal ip:port, queried over TCP; see below
+      names:
+        - replica.scope.service.services.region-a.example.internal
+        - replica.scope.service.services.region-b.example.internal
+```
+
+**Lookup.** Per name the guard makes three lookups with the pure-Go resolver, always for the absolute name (a trailing
+dot is added), so a resolver search list can never answer for it: A records (`ip4`), AAAA records (`ip6`), and an
+unfiltered cross-check (`ip`). A lookup error other than "no such name / no data" fails the name. The one exception is
+an AAAA lookup whose records were all IPv4-mapped (the resolver reports "no suitable address found"); the cross-check
+covers those. An address the cross-check returns that the family lookups do not explain fails the name, and so does a
+cross-check that finds nothing while a family returned records. One family being absent is fine only when the other
+returned records. Names are looked up concurrently inside the guard's one-second bound for a resolver call. An address
+repeated inside one answer counts once.
+
+**Failure handling.** An empty answer is a failure, never "zero replicas": a name that lists nobody cannot be told
+apart from a registry that lost its entries. The price is that a region with no passing standby stops the stream under
+`failMode: closed`. A failure of any name fails the whole refresh (the set is never partial), and the same `host:port`
+under two names is an error rather than a merge. A failing refresh is retried on the next gated transaction and counts
+against `timeout`; when it expires, the transaction follows `failMode`, as for a standby that is behind. A
+configuration that fails validation, or a name that cannot be resolved at startup, fails the connector start.
+
+**Nameserver.** With `nameserver` set, every query goes to that address over TCP. Point it at a Consul agent's DNS port
+to remove any forwarder from the path. Without it the system resolver configuration is used, and the guard logs one
+warning at startup: Consul cuts a UDP answer to `udp_answer_limit` (3) records when the querier does not use EDNS, which
+a forwarder in between may do, and it does so silently, so a standby can be missing from the set. Set `nameserver`, or
+confirm that your resolver path returns complete answers.
+
+**Go hook.** Authentication, timelines and sources other than DNS are not part of the block. Set
+`VisibilityGuardConfig.ResolveReplicas` in Go instead; it is mutually exclusive with the block and with `replicas`.
+Its contract is documented on the field in `config/config.go`: return an error unless the cluster was reached and
+identified; a non-nil empty slice means "proved, zero replicas", while a nil slice is an invalid answer and is rejected.
+
+**Discovery limits.** The guarantee above holds for the members the guard gates. Discovery adds these residuals:
+
+- **Timelines are unknown.** DNS carries no timeline, so every member is polled without the timeline rule. The guarantee
+  is conditional: it holds only if your routing never sends reads to a standby that sits on an orphaned history after a
+  crash failover (a standby that received WAL the new primary never had). A static list has the same gap; a Go hook that
+  supplies timelines narrows it.
+- **Promotion.** A standby promoted while the name still lists it answers "not in recovery", the re-resolve still lists
+  it, the error is fatal and the stream restarts, again and again until the name stops listing the node: typically about
+  one health-check interval. There is no hard bound if the health publisher stalls or DNS is stale, and an
+  orchestrator's restart backoff (for example CrashLoopBackOff) can stretch a few seconds of DNS lag into a minute of
+  downtime.
+- **Answer freshness.** Consul serving stale reads (`max_stale`), forwarder caches and minimum-TTL floors bound how
+  fresh an answer is. A standby that was added or removed is picked up only after the health-check interval plus up to
+  `refreshInterval`, plus those caches.
+- **Complete answers.** Without `nameserver`, a forwarder that drops EDNS makes Consul cut the answer to 3 records
+  silently (see above). Entries in `/etc/hosts` override DNS for the names they match. The standard library resolver
+  is also trusted for message integrity: it accepts a TCP answer that still carries the truncation flag and can return
+  the records parsed before a malformed tail, so a damaged answer can lack a standby without an error; the upgrade
+  path is a message-level DNS client that rejects truncated or partially parsed answers.
+- **Warning-state instances** are returned by Consul unless `only_passing` is set on the DNS configuration, so a
+  standby whose health check is only warning stays in the set (and is gated).
+- **Liveness.** With discovery configured, DNS (and the registry behind it) becomes a liveness dependency of the stream:
+  once the set is older than `refreshInterval` and a refresh has not succeeded, dispatch is held and then follows
+  `failMode`.
+- **Coverage is an operator contract.** List one name per region or cluster your consumers read from; safety needs every
+  routed standby to be gated. A `standby_leader` of a standby cluster is not under `replica.`: list its own name if
+  anything routes reads to it. The library does not verify coverage. A static `replicas` list must cover every region or
+  cluster consumers read from in the same way.
+
+Design record: [docs/replica-guard-design.md](./docs/replica-guard-design.md).
 
 **Guarantee.** Everything delivered to the handler is committed on the server (with or without the guard). With the
 guard on, a fresh snapshot taken on the same primary after the handler was called also sees the row. With `replicas`
@@ -511,7 +647,7 @@ connection lost) restarts the stream with the error class `visibility guard unre
 and is redelivered from the confirmed LSN. `failMode: open`: after `timeout` the event is dispatched with a warning and
 `go_pq_cdc_visibility_fail_open_total` is incremented; guard errors still restart the stream. `timeout` must stay below
 half of the server's `wal_sender_timeout` (checked at startup, skipped when it is `0`) because keepalive replies stop
-while the gate blocks. Waits are recorded in `go_pq_cdc_visibility_wait_duration_seconds`, timeouts in
+while the gate blocks when `statusUpdateInterval` is disabled. Waits are recorded in `go_pq_cdc_visibility_wait_duration_seconds`, timeouts in
 `go_pq_cdc_visibility_timeout_total`.
 
 With `replicas`, a standby that is unreachable or still behind when `timeout` expires counts as a timeout and follows
@@ -615,10 +751,12 @@ the `/metrics` endpoint.
 | go_pq_cdc_update_total                              | The total number of `UPDATE` operations captured on specific tables.                                  | slot_name, host| Counter    |
 | go_pq_cdc_delete_total                              | The total number of `DELETE` operations captured on specific tables.                                  | slot_name, host| Counter    |
 | go_pq_cdc_insert_total                              | The total number of `INSERT` operations captured on specific tables.                                  | slot_name, host| Counter    |
+| go_pq_cdc_logical_message_total                     | The total number of logical decoding messages delivered to the handler.                               | slot_name, host| Counter    |
 | go_pq_cdc_cdc_latency_current                       | The current latency in capturing data changes from PostgreSQL, in nanoseconds.                       | slot_name, host| Gauge      |
 | go_pq_cdc_cdc_latency_current_milliseconds          | The current latency in capturing data changes from PostgreSQL, in milliseconds.                      | slot_name, host| Gauge      |
 | go_pq_cdc_process_latency_current                   | The current latency in processing the captured data changes, in nanoseconds.                         | slot_name, host| Gauge      |
 | go_pq_cdc_process_latency_current_milliseconds      | The current latency in processing the captured data changes, in milliseconds.                        | slot_name, host| Gauge      |
+| go_pq_cdc_message_buffer_length                    | Messages queued in the stream's internal channel, read at scrape time, out of a capacity of 1000. Near 1000 means the consumer cannot keep up; near 0 while slot lag grows means the upstream is the bottleneck. | slot_name, host| Gauge      |
 | go_pq_cdc_replication_slot_slot_confirmed_flush_lsn | The last confirmed flush Log Sequence Number (LSN) in the PostgreSQL replication slot.                | slot_name, host| Gauge      |
 | go_pq_cdc_replication_slot_slot_current_lsn         | The current Log Sequence Number (LSN) being processed in the PostgreSQL replication slot.             | slot_name, host| Gauge      |
 | go_pq_cdc_replication_slot_slot_is_active           | Indicates whether the PostgreSQL replication slot is currently active (1 for active, 0 for inactive). | slot_name, host| Gauge      |

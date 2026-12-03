@@ -18,6 +18,7 @@ type Connection interface {
 	ReceiveMessage(ctx context.Context) (pgproto3.BackendMessage, error)
 	Frontend() *pgproto3.Frontend
 	Exec(ctx context.Context, sql string) *pgconn.MultiResultReader
+	SetWriteDeadline(time.Time) error
 }
 
 type connection struct {
@@ -64,6 +65,16 @@ func (c *connection) Close(ctx context.Context) error {
 		return nil
 	}
 	return c.PgConn.Close(ctx)
+}
+
+// SetWriteDeadline bounds the next socket write. The replication stream uses it
+// for standby status updates so a peer that stops reading cannot hold connMu
+// (and with it Close) indefinitely. A zero time clears the deadline.
+func (c *connection) SetWriteDeadline(t time.Time) error {
+	if c.PgConn == nil {
+		return errors.New("connection is not open")
+	}
+	return c.PgConn.Conn().SetWriteDeadline(t)
 }
 
 func connect(ctx context.Context, dsn string) (*pgconn.PgConn, error) {

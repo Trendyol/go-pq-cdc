@@ -15,6 +15,7 @@ import (
 	cdc "github.com/Trendyol/go-pq-cdc"
 	"github.com/Trendyol/go-pq-cdc/config"
 	"github.com/Trendyol/go-pq-cdc/pq"
+	"github.com/Trendyol/go-pq-cdc/pq/message/format"
 	"github.com/Trendyol/go-pq-cdc/pq/replication"
 	"github.com/stretchr/testify/require"
 )
@@ -22,6 +23,7 @@ import (
 const (
 	replicationDisconnectHelperEnv   = "CDC_REPLICATION_DISCONNECT_HELPER"
 	replicationDisconnectHelperReady = "CDC_HELPER_READY"
+	onlineSnapshotCrashHelperEnv     = "CDC_TEST_ONLINE_SNAPSHOT_CRASH"
 )
 
 // TestUnexpectedDisconnectRestartsProcess terminates the live walsender after CDC
@@ -160,8 +162,22 @@ func runReplicationDisconnectHelper() int {
 	}
 	cfg.Metric.Port = metricPort
 
+	onlineCrash := os.Getenv(onlineSnapshotCrashHelperEnv) == "1"
+	if onlineCrash {
+		cfg.Slot.CreateIfNotExists = false
+		cfg.Publication.CreateIfNotExists = false
+		cfg.Snapshot = config.SnapshotConfig{
+			Enabled: true, Mode: config.SnapshotModeInitial, Strategy: config.SnapshotStrategyOnline,
+		}
+	}
+
 	ctx := context.Background()
 	connector, err := cdc.NewConnector(ctx, cfg, func(lCtx *replication.ListenerContext) {
+		if snap, ok := lCtx.Message.(*format.Snapshot); onlineCrash && ok && snap.EventType == format.SnapshotEventTypeData {
+			fmt.Println(replicationDisconnectHelperReady)
+			<-lCtx.Context.Done() // The parent kills this process before it can ACK the chunk.
+			return
+		}
 		_ = lCtx.Ack()
 	})
 	if err != nil {
@@ -178,8 +194,10 @@ func runReplicationDisconnectHelper() int {
 		return 1
 	}
 
-	fmt.Println(replicationDisconnectHelperReady)
-	_ = os.Stdout.Sync()
+	if !onlineCrash {
+		fmt.Println(replicationDisconnectHelperReady)
+		_ = os.Stdout.Sync()
+	}
 
 	select {}
 }

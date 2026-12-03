@@ -1,0 +1,366 @@
+package replication
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+
+	"github.com/Trendyol/go-pq-cdc/pq"
+	"github.com/Trendyol/go-pq-cdc/pq/message"
+	"github.com/Trendyol/go-pq-cdc/pq/message/format"
+	"github.com/Trendyol/go-pq-cdc/pq/message/tuple"
+	"github.com/Trendyol/go-pq-cdc/pq/snapshot"
+	"github.com/jackc/pgx/v5/pgproto3"
+)
+
+const onlineAckTimeout = 30 * time.Second
+
+// onlineProcessor reads and delivers one event at a time during bootstrap. It
+// stops after final HIGH's COMMIT, without reading ahead of the normal sink.
+type onlineProcessor struct {
+	stream    *stream
+	snapshot  *snapshot.Online
+	window    *onlineWindow
+	marker    string
+	xid       uint32
+	commitLSN pq.LSN
+	done      bool
+}
+
+func (p *onlineProcessor) run(ctx context.Context) error {
+	if p.snapshot.Completed() {
+		return nil
+	}
+	if err := p.deliver(ctx, &Message{message: &format.Snapshot{
+		EventType: format.SnapshotEventTypeBegin, ServerTime: time.Now().UTC(),
+	}}); err != nil {
+		return err
+	}
+	var retryAt time.Time
+	for !p.done && ctx.Err() == nil {
+		if p.window == nil && p.xid == 0 && !time.Now().Before(retryAt) {
+			err := p.readChunk(ctx)
+			if errors.Is(err, snapshot.ErrOnlineBusy) {
+				// Retry between transactions without blocking CDC on the lock.
+				retryAt = time.Now().Add(100 * time.Millisecond)
+			} else if err != nil {
+				return err
+			}
+		}
+		raw, ok, _ := p.stream.receiveMessage(ctx)
+		if !ok {
+			continue
+		}
+		if raw == nil {
+			return errors.New("online snapshot replication connection stopped")
+		}
+		if _, notice := raw.(*pgproto3.NoticeResponse); notice {
+			continue
+		}
+		frame, ok := p.stream.extractPayload(raw)
+		if !ok || len(frame.Data) == 0 {
+			return fmt.Errorf("invalid online replication frame %T", raw)
+		}
+		if err := p.readFrame(ctx, frame.Data); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func (p *onlineProcessor) readChunk(ctx context.Context) error {
+	chunk, err := p.snapshot.Next(ctx)
+	if err != nil {
+		return err
+	}
+	if chunk == nil {
+		return errors.New("online snapshot exhausted without final HIGH")
+	}
+	p.window, err = newOnlineWindow(chunk)
+	return err
+}
+
+func (p *onlineProcessor) readFrame(ctx context.Context, data []byte) error {
+	switch data[0] {
+	case message.PrimaryKeepaliveMessageByteID:
+		keepalive, err := format.NewPrimaryKeepaliveMessage(data[1:])
+		if err == nil && keepalive.ReplyRequested {
+			return p.stream.sendStandbyStatusUpdate(ctx)
+		}
+		return err
+	case message.XLogDataByteID:
+	default:
+		return fmt.Errorf("unexpected online replication frame %q", data[0])
+	}
+
+	xld, err := ParseXLogData(data[1:])
+	if err != nil {
+		return err
+	}
+	p.stream.metric.SetCDCLatency(time.Since(xld.ServerTime).Nanoseconds())
+	decoded, err := message.New(xld.WALData, false, xld.ServerTime, p.stream.relation)
+	if errors.Is(err, message.ErrorByteNotSupported) && onlineMetadata(xld.WALData) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("decode online snapshot WAL: %w", err)
+	}
+	switch m := decoded.(type) {
+	case *format.Begin:
+		if p.xid != 0 || m.Xid == 0 || m.FinalLSN == 0 {
+			return errors.New("invalid BEGIN in online snapshot")
+		}
+		p.xid, p.commitLSN = m.Xid, m.FinalLSN
+		return nil
+	case *format.Commit:
+		if p.xid == 0 || m.CommitLSN != p.commitLSN || m.TransactionEndLSN <= m.CommitLSN {
+			return errors.New("invalid COMMIT in online snapshot")
+		}
+		p.xid, p.commitLSN = 0, 0
+	case *format.StreamStart, *format.StreamStop, *format.StreamCommit, *format.StreamAbort:
+		return errors.New("unexpected streamed transaction in online snapshot")
+	default:
+		if p.xid == 0 || decoded == nil {
+			return errors.New("online snapshot received a change outside a transaction")
+		}
+		switch m := decoded.(type) {
+		case *format.Insert:
+			m.LSN = xld.WALStart
+		case *format.Update:
+			m.LSN = xld.WALStart
+		case *format.Delete:
+			m.LSN = xld.WALStart
+		}
+	}
+	return p.process(ctx, &Message{
+		message: decoded, walStart: int64(xld.WALStart), xid: p.xid, commitLSN: p.commitLSN,
+	})
+}
+
+func (p *onlineProcessor) process(ctx context.Context, msg *Message) error {
+	if commit, ok := msg.message.(*format.Commit); ok {
+		return p.commit(ctx, commit)
+	}
+	if p.snapshot != nil {
+		control := p.snapshot.ControlOID()
+		if isOnlineControlRow(msg.message, control) {
+			switch m := msg.message.(type) {
+			case *format.Update:
+				if p.window != nil && m.NewDecoded["slot_name"] == p.stream.config.Slot.Name &&
+					m.NewDecoded["token"] == p.window.chunk.Token {
+					phase, _ := m.NewDecoded["phase"].(string)
+					if phase != "low" && phase != "high" {
+						return fmt.Errorf("unexpected online snapshot marker phase %q", phase)
+					}
+					p.marker = phase
+				}
+			case *format.Delete:
+				return errors.New("online snapshot control row was deleted")
+			}
+			return nil
+		}
+		if m, ok := msg.message.(*format.Truncate); ok {
+			for _, oid := range m.RelationOIDs {
+				if oid == control {
+					return errors.New("online snapshot control table was truncated")
+				}
+			}
+		}
+	}
+	if p.window != nil && p.window.open {
+		if err := p.window.evict(msg.message); err != nil {
+			return err
+		}
+	}
+	if p.stream.isHeartbeatMessage(msg.message) {
+		return nil
+	}
+	return p.deliver(ctx, msg)
+}
+
+func isOnlineControlRow(change any, oid uint32) bool {
+	switch m := change.(type) {
+	case *format.Relation:
+		return m.OID == oid
+	case *format.Insert:
+		return m.OID == oid
+	case *format.Update:
+		return m.OID == oid
+	case *format.Delete:
+		return m.OID == oid
+	}
+	return false
+}
+
+func (p *onlineProcessor) commit(ctx context.Context, msg *format.Commit) error {
+	switch p.marker {
+	case "low":
+		if p.window.open {
+			return errors.New("duplicate online snapshot LOW")
+		}
+		p.window.open = true
+	case "high":
+		if !p.window.open {
+			return errors.New("online snapshot HIGH arrived without LOW")
+		}
+		for i, row := range p.window.chunk.Rows {
+			if row == nil { // Evicted by a committed change.
+				continue
+			}
+			row.LSN = msg.CommitLSN
+			row.IsLast = i == p.window.last && p.window.chunk.Last
+			if err := p.deliver(ctx, &Message{message: row}); err != nil {
+				return err
+			}
+		}
+		last := p.window.chunk.Last
+		p.window = nil
+		if last {
+			if err := p.deliver(ctx, &Message{message: &format.Snapshot{
+				EventType: format.SnapshotEventTypeEnd, LSN: msg.CommitLSN, ServerTime: msg.CommitTime,
+			}}); err != nil {
+				return err
+			}
+			if err := p.snapshot.Complete(ctx); err != nil {
+				return err
+			}
+			p.done = true
+		}
+	}
+	p.marker = ""
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	p.stream.UpdateConfirmedXLogPos(msg.TransactionEndLSN)
+	// Report only the safe frontier as received during bootstrap. The server's
+	// advertised WAL tip isn't proof we have read it.
+	p.stream.UpdateXLogPos(msg.TransactionEndLSN)
+	return nil
+}
+
+// deliver doesn't move any WAL cursor. Wait for one durable event at a time,
+// including snapshot notifications, before accepting the next COMMIT boundary.
+func (p *onlineProcessor) deliver(ctx context.Context, msg *Message) error {
+	ctx, cancel := context.WithTimeout(ctx, onlineAckTimeout)
+	defer cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ack := make(chan struct{})
+	var once sync.Once
+	p.stream.dispatchToListener(ctx, msg, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		once.Do(func() { close(ack) })
+		return nil
+	})
+	select {
+	case <-ack:
+		return ctx.Err()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type onlineWindow struct {
+	chunk *snapshot.OnlineChunk
+	index map[int64]int
+	last  int
+	open  bool
+}
+
+func newOnlineWindow(c *snapshot.OnlineChunk) (*onlineWindow, error) {
+	w := &onlineWindow{chunk: c, index: make(map[int64]int, len(c.Rows)), last: len(c.Rows) - 1}
+	for i, row := range c.Rows {
+		key, err := onlineKey(row.Data[c.Key])
+		if err != nil {
+			return nil, err
+		}
+		w.index[key] = i
+	}
+	return w, nil
+}
+
+func (w *onlineWindow) evict(change any) error {
+	schema, table := w.chunk.Schema, w.chunk.Table
+	switch m := change.(type) {
+	case *format.Insert:
+		if m.TableNamespace == schema && m.TableName == table {
+			return w.remove(m.Decoded[w.chunk.Key])
+		}
+	case *format.Update:
+		if m.TableNamespace == schema && m.TableName == table {
+			if m.OldTupleType != format.UpdateTupleTypeOld {
+				return fmt.Errorf("online snapshot update of %s.%s lacks FULL identity", schema, table)
+			}
+			if m.NewTupleData != nil {
+				for _, c := range m.NewTupleData.Columns {
+					if c.DataType == tuple.DataTypeToast {
+						return fmt.Errorf("online snapshot update of %s.%s has unresolved TOAST", schema, table)
+					}
+				}
+			}
+			if err := w.remove(m.OldDecoded[w.chunk.Key]); err != nil {
+				return err
+			}
+			return w.remove(m.NewDecoded[w.chunk.Key])
+		}
+	case *format.Delete:
+		if m.TableNamespace == schema && m.TableName == table {
+			return w.remove(m.OldDecoded[w.chunk.Key])
+		}
+	case *format.Truncate:
+		for _, rel := range m.Relations {
+			if rel.Namespace == schema && rel.Name == table {
+				clear(w.index)
+				clear(w.chunk.Rows)
+				w.last = -1
+				break
+			}
+		}
+	}
+	return nil
+}
+
+func (w *onlineWindow) remove(value any) error {
+	k, err := onlineKey(value)
+	if err != nil {
+		return err
+	}
+	if i, ok := w.index[k]; ok {
+		w.chunk.Rows[i] = nil
+		delete(w.index, k)
+		for w.last >= 0 && w.chunk.Rows[w.last] == nil {
+			w.last--
+		}
+	}
+	return nil
+}
+
+func onlineKey(v any) (int64, error) {
+	switch n := v.(type) {
+	case int32:
+		return int64(n), nil
+	case int64:
+		return n, nil
+	default:
+		return 0, fmt.Errorf("online snapshot expected a non-null integer primary key, got %T", v)
+	}
+}
+
+func onlineMetadata(b []byte) bool {
+	if len(b) == 0 || b[len(b)-1] != 0 {
+		return false
+	}
+	switch message.Type(b[0]) {
+	case message.TypeByte:
+		return len(b) >= 7 && bytes.Count(b[5:], []byte{0}) == 2
+	case message.OriginByte:
+		return len(b) >= 10 && bytes.Count(b[9:], []byte{0}) == 1
+	}
+	return false
+}

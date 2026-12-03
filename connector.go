@@ -75,9 +75,6 @@ func NewConnectorWithConfigFile(ctx context.Context, configFilePath string, list
 
 func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc) (Connector, error) {
 	cfg.SetDefault()
-	if cfg.Snapshot.Strategy == config.SnapshotStrategyOnline {
-		return nil, fmt.Errorf("snapshot.strategy online requires NewOnlineConnector and a synchronous durable handler")
-	}
 	if err := cfg.Validate(); err != nil {
 		return nil, errors.Wrap(err, "config validation")
 	}
@@ -89,10 +86,6 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 	if cfg.IsSnapshotOnlyMode() {
 		return newSnapshotOnlyConnector(ctx, cfg, listenerFunc)
 	}
-
-	// if cfg.IsOnlineSnapshotMode() {
-	//	newOnlineSnapshotConnector(ctx, cfg, listenerFunc)
-	//}
 
 	// Normal CDC mode: full setup with publication, slot, stream
 	// Normal connection for publication setup
@@ -111,18 +104,23 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 
 	m := metric.NewMetric(cfg.Slot.Name)
 
-	// Get tables to snapshot (either from snapshot.tables or publication.tables)
-	snapshotTables, err := cfg.GetSnapshotTables(publicationInfo)
-	if err != nil {
-		return nil, errors.Wrap(err, "get snapshot tables")
+	var snapshotter *snapshot.Snapshotter
+	if !cfg.IsOnlineSnapshot() {
+		snapshotTables, err := cfg.GetSnapshotTables(publicationInfo)
+		if err != nil {
+			return nil, errors.Wrap(err, "get snapshot tables")
+		}
+		snapshotter, err = initializeSnapshot(ctx, cfg, snapshotTables, m)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	snapshotter, err := initializeSnapshot(ctx, cfg, snapshotTables, m)
-	if err != nil {
-		return nil, err
+	newStream := replication.NewStream
+	if cfg.IsOnlineSnapshot() {
+		newStream = replication.NewOnlineStream
 	}
-
-	stream := replication.NewStream(cfg.ReplicationDSN(), cfg, m, listenerFunc)
+	stream := newStream(cfg.ReplicationDSN(), cfg, m, listenerFunc)
 
 	sl := slot.NewSlot(cfg.ReplicationDSN(), cfg.DSN(), cfg.Slot, m, stream.(slot.XLogUpdater))
 
@@ -182,10 +180,6 @@ func newSnapshotOnlyConnector(ctx context.Context, cfg config.Config, listenerFu
 	}, nil
 }
 
-func newOnlineSnapshotConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc) (Connector, error) {
-	return nil, nil
-}
-
 func setupHeartbeatAndPublication(ctx context.Context, cfg config.Config, conn pq.Connection) (*heartbeat.Heartbeat, *publication.Config, error) {
 	var hb *heartbeat.Heartbeat
 	if cfg.IsHeartbeatEnabled() {
@@ -193,6 +187,12 @@ func setupHeartbeatAndPublication(ctx context.Context, cfg config.Config, conn p
 		if err := hb.EnsureTable(ctx, conn); err != nil {
 			return nil, nil, errors.Wrap(err, "create heartbeat table")
 		}
+	}
+
+	// Online admission validates the pre-provisioned publication on the same
+	// primary immediately after acquiring the slot.
+	if cfg.IsOnlineSnapshot() {
+		return hb, nil, nil
 	}
 
 	publicationInfo, err := initializePublication(ctx, cfg, conn)
@@ -271,17 +271,9 @@ func (c *connector) Start(ctx context.Context) {
 		return
 	}
 
-	// incremental snapshot mode
-	// if c.cfg.IsOnlineSnapshotMode() {
-	//	// TODO: setup online snapshot + CDC
-	//	// skips snapshot.Enabled check since it's reserved for snapshotting before CDC stream starts
-
-	//	return
-	//}
-
 	// Snapshot Pre-phase (optional): Prepare → CreateSlot → Execute
 	// This happens BEFORE the normal CDC flow to avoid data loss
-	if c.cfg.Snapshot.Enabled && c.shouldTakeSnapshot(ctx) {
+	if !c.cfg.IsOnlineSnapshot() && c.cfg.Snapshot.Enabled && c.shouldTakeSnapshot(ctx) {
 		if err := c.prepareSnapshotAndSlot(ctx); err != nil {
 			logger.Error("snapshot preparation failed", "error", err)
 			return
@@ -303,7 +295,9 @@ func (c *connector) Start(ctx context.Context) {
 	}
 
 	// Normal CDC flow (unchanged for backward compatibility)
-	c.CaptureSlot(ctx)
+	if !c.cfg.IsOnlineSnapshot() {
+		c.CaptureSlot(ctx)
+	}
 
 	if err := c.stream.Connect(ctx); err != nil {
 		logger.Error("stream connection failed", "error", err)
@@ -312,7 +306,7 @@ func (c *connector) Start(ctx context.Context) {
 
 	err := c.stream.Open(ctx)
 	if err != nil {
-		if goerrors.Is(err, replication.ErrorSlotInUse) {
+		if !c.cfg.IsOnlineSnapshot() && goerrors.Is(err, replication.ErrorSlotInUse) {
 			logger.Info("capture failed")
 			c.Start(ctx)
 			return
@@ -337,6 +331,13 @@ func (c *connector) Start(ctx context.Context) {
 
 	c.readyCh <- struct{}{}
 
+	if c.cfg.IsOnlineSnapshot() {
+		select {
+		case <-ctx.Done():
+		case <-c.cancelCh:
+		}
+		return
+	}
 	<-c.cancelCh
 	logger.Debug("cancel channel triggered")
 }

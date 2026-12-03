@@ -39,9 +39,6 @@ func TestMain(m *testing.M) {
 	if os.Getenv(replicationDisconnectHelperEnv) == "1" {
 		os.Exit(runReplicationDisconnectHelper())
 	}
-	if os.Getenv("CDC_ONLINE_HELPER") != "" {
-		os.Exit(runOnlineHelper())
-	}
 	code, err := runIntegrationSuite(m.Run)
 	if err != nil {
 		log.Print(err)
@@ -120,7 +117,7 @@ func logIntegrationFixture(ctx context.Context, conn pq.Connection) error {
 	if err != nil {
 		return fmt.Errorf("image evidence: %w", err)
 	}
-	log.Printf("integration fixture: image=%s %s server_version_num=%s server=%s legacy_protocols=%v online_effective_protocol=1", postgresImage(), imageEvidence, rows[0].Rows[0][0], rows[0].Rows[0][1], protoVersions)
+	log.Printf("integration fixture: image=%s %s server_version_num=%s server=%s protocols=%v", postgresImage(), imageEvidence, rows[0].Rows[0][0], rows[0].Rows[0][1], protoVersions)
 	return nil
 }
 

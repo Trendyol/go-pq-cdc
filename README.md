@@ -28,6 +28,8 @@ Both active modules enforce this minimum. CI reads the version from `go.mod`.
 📚 **[Read Full Documentation](docs/SNAPSHOT_FEATURE.md)** for detailed architecture, configuration, and best practices.
 📚 **[Protocol Version & Streaming Transactions](docs/PROTO_VERSION_SUPPORT.md)** for `proto_version` behavior and migration guidance.
 
+To deliver committed changes during the scan, opt in to the [online initial snapshot strategy](docs/online-snapshot-v1.md) with `snapshot.strategy: online`. The default remains offline.
+
 ### Contents
 
 - [go-pq-cdc   ](#go-pq-cdc---)
@@ -360,22 +362,6 @@ You can run [Replica Identity Using Index](./example/replica-identity-using-inde
 
 You can run [Replica Identity Nothing](./example/replica-identity-nothing) for an insert-only `NOTHING` example.
 
-### Online initial snapshot: capability-based admission
-
-`snapshot.strategy` selects `consistent` (the default) or `online`.
-Online mode requires `NewOnlineConnector` and a synchronous durable handler.
-It captures CDC between bounded snapshot windows rather than deferring all CDC until the snapshot ends.
-
-The online path requires a PostgreSQL primary with the required capabilities, protocol 1, and immutable single integer-family primary keys.
-There is no major-version allowlist. CI profiles cover PostgreSQL 15, 16 and 17; untested releases are not automatically qualified.
-It requires `REPLICA IDENTITY FULL`, a frozen schema, and an explicit business-table publication with the watermark table.
-Unsupported keys, types, publication features and failover conditions fail closed.
-Delivery is at least once. The sink must reject stale orders and retain identity records and delete tombstones.
-
-Read the [online snapshot guide](docs/ONLINE_SNAPSHOT.md) for supported types, provisioning, limits, readiness, monitoring, shutdown and recovery.
-See its [validation section](docs/ONLINE_SNAPSHOT.md#validation) for test and security-check commands.
-The example sink does not certify an arbitrary production deployment.
-
 ### Configuration
 
 | Variable                                |   Type   | Required | Default | Description                                                                                           | Options                                                                                                                                            |
@@ -406,15 +392,7 @@ The example sink does not certify an arbitrary production deployment.
 | `slot.infoTimeout`                      | duration | no | 5s | Bounds a slot-status query, admission wait and its single reconnect. | Negative values are rejected. Caller deadlines can shorten this limit. |
 | `slot.protoVersion`                     |   int    |    no    |    2    | `pgoutput` protocol version used in `START_REPLICATION`                                               | `1`: PostgreSQL 10+ compatibility, no streaming transaction protocol messages. `2`: PostgreSQL 14+, enables streaming/messages options.           |
 | `slot.failover`                         |   bool   |    no    |  false  | Create the slot with `FAILOVER true` (PostgreSQL 17+) so standbys running `sync_replication_slots` keep a synchronized copy; an existing slot is altered with `ALTER_REPLICATION_SLOT … (FAILOVER true)`. | Rejected with a clear error on older servers. Needs `synchronized_standby_slots` on the primary, see [Failover slots](#failover-slots-postgresql-17). |
-| `snapshot.strategy`                     | string | no | consistent | Select the snapshot implementation. | `consistent` uses the legacy constructor. `online` requires `NewOnlineConnector`, `mode: initial`, and explicit `slot.protoVersion: 1`. |
-| `snapshot.online.queryTimeout` | duration | no | 5s | Limit each online source query/startup operation. | Positive duration. |
-| `snapshot.online.deliveryTimeout` | duration | no | 30s | Limit a synchronous online handler or observer call. | The callback must honor cancellation. |
-| `snapshot.online.chunkBytes` | int64 | no | 4194304 | Bound encoded/raw work for an online chunk. | A row-count limit also applies. Not a total RSS bound. |
-| `snapshot.online.transactionBytes` | int64 | no | 16777216 | Bound one encoded online transaction. | Must admit BEGIN/COMMIT. |
-| `snapshot.online.queueBytes` | int64 | no | 33554432 | Bound online encoded queue/assembly work. | Must admit one maximum transaction. |
-| `snapshot.online.checkpointInterval` | duration | no | 1s | Set the online checkpoint interval. | Positive duration. |
-| `snapshot.online.markerInterval` | duration | no | 5s | Set the online marker interval. | Positive duration. |
-| `snapshot.enabled`                      |   bool   |    no    |  false  | Enable initial snapshot feature | CDC ordering depends on `snapshot.strategy`. |
+| `snapshot.enabled`                      |   bool   |    no    |  false  | Enable initial snapshot feature                                                                       | When enabled, captures existing data before starting CDC.                                                                                          |
 | `snapshot.mode`                         |  string  |    no    |  never  | Snapshot mode: `initial`, `never`, or `snapshot_only`                                                 | **initial:** Take snapshot only if no previous snapshot exists, then start CDC. <br> **never:** Skip snapshot, start CDC immediately. <br> **snapshot_only:** Take snapshot and exit (no CDC, no replication slot required). |
 | `snapshot.chunkSize`                    |  int64   |    no    |  8000   | Number of rows per chunk during snapshot                                                              | Adjust based on table size. Larger chunks = fewer chunks but more memory per chunk.                                                               |
 | `snapshot.claimTimeout`                 | duration |    no    |  30s    | Timeout to reclaim stale chunks                                                                       | If a worker doesn't send heartbeat for this duration, chunk is reclaimed by another worker.                                                        |
@@ -464,10 +442,6 @@ Streaming behavior for `proto_version: 2`:
 - This prevents rolled-back streamed transactions from leaking to consumers.
 
 ### Visibility Guard
-
-**Online visibility policy.** `visibilityGuard.enabled` controls transaction visibility checks during both online snapshot and CDC tailing. With the guard disabled (default), source identity is validated at startup/restart only; no per-transaction visibility SQL runs. **Disabling the guard removes SQL-visible LOW/HIGH fence guarantees and can compromise snapshot reconciliation if WAL commit delivery precedes SQL visibility.** Enable the guard to retain those guarantees. Committed-envelope delivery, watermark/conflict processing, and durable checkpoint-before-ACK remain unchanged. Online still rejects replica guards and `failMode: open`.
-
-**Online schema policy.** Publication, table profile, columns and primary key are catalog-validated at startup/restart only. During snapshot, processing uses that captured schema without repeated catalog queries. Keep DDL/publication changes frozen during snapshot: catalog-only changes are not proactively detected, and row-level validation alone does not preserve the former schema-freeze guarantee. After durable completion, CDC uses each change's pgoutput Relation descriptor without per-envelope publication/schema SQL. Compatible non-key column additions, removals, and renames follow incoming row images. Online retains FULL-image, supported-type, startup integer-key, and row-level key-mutation restrictions. Primary-key-only DDL and publication removal are not proactively detected during tailing. Startup/restart still validates the persisted configuration/schema fingerprint; an evolved schema can therefore require explicit reconciliation before restart. Target schema migration is the handler's responsibility.
 
 **Mechanism.** The logical walsender streams a transaction as soon as its commit record is flushed to WAL. The rows
 become visible to new snapshots only later, when the committing backend finishes (`ProcArrayEndTransaction`), and with
@@ -663,12 +637,6 @@ the `/metrics` endpoint.
 | go_pq_cdc_visibility_replica_checks_total           | Transactions certified per standby: `cached` (a poll under 1 s old already passed the commit) or `polled`. | slot_name, host, replica, result | Counter |
 | runtime metrics                                     | [Prometheus Collector](https://golang.bg/src/runtime/metrics/description.go)                          | N/A            | N/A        |
 
-Online mode does not start this HTTP server automatically.
-Register `connector.MetricsCollector()` in the host application's Prometheus registry to expose `go_pq_cdc_online_*` counters and gauges.
-Use `Health().Running` with the required capture/snapshot flag for application readiness.
-Counter values reset with each connector instance. Encoded-byte gauges do not measure process RSS.
-See the [online monitoring contract](docs/ONLINE_SNAPSHOT.md#monitoring-procedure) for metric names and WAL/backpressure alerts.
-
 ### Grafana Dashboard
 
 Import the grafana dashboard [json file](./grafana/dashboard.json).
@@ -680,11 +648,9 @@ Import the grafana dashboard [json file](./grafana/dashboard.json).
 |-------------------|-------------------|-----------------------------------|-------|
 | 0.0.2 or higher   | 1                 | 10                                | No streaming transaction protocol messages |
 | 0.0.2 or higher   | 2                 | 14                                | Supports streamed in-progress transactions |
-| Online opt-in profile | 1 | Capability-checked primary | Immutable integer PK, frozen supported schema, FULL identity. CI profiles: PG15/16/17. No failover or protocol downgrade. |
 
 ### Breaking Changes
 
 | Date taking effect | Version | Change | How to check |
 |--------------------|---------|--------|--------------|
-| Next release | TBD | Online strategy requires `NewOnlineConnector` and synchronous durable delivery. The default remains `consistent`. | Review the [online snapshot guide](docs/ONLINE_SNAPSHOT.md). |
 | Next release       | TBD     | Startup fails when heartbeat is enabled but the heartbeat table is missing from a selective publication. | Ensure `publication.tables` includes your heartbeat table, or use a `FOR ALL TABLES` publication. See [Upgrade: heartbeat table must be in publication](#upgrade-heartbeat-table-must-be-in-publication). |

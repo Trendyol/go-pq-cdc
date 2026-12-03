@@ -22,15 +22,27 @@ func New(conn pq.Connection) *Replication {
 }
 
 func (r *Replication) Start(publicationName, slotName string, startLSN pq.LSN, protoVersion int) error {
+	return r.start(publicationName, slotName, startLSN, protoVersion, false)
+}
+
+func (r *Replication) start(publicationName, slotName string, startLSN pq.LSN, protoVersion int, online bool) error {
 	pluginArguments := []string{
 		fmt.Sprintf("proto_version '%d'", protoVersion),
 	}
 
 	if protoVersion >= 2 {
-		pluginArguments = append(pluginArguments, "messages 'true'", "streaming 'true'")
+		if online {
+			pluginArguments = append(pluginArguments, "messages 'false'", "streaming 'false'")
+		} else {
+			pluginArguments = append(pluginArguments, "messages 'true'", "streaming 'true'")
+		}
 	}
 
-	pluginArguments = append(pluginArguments, "publication_names '"+publicationName+"'")
+	if online {
+		// pgoutput parses this option as a list of SQL identifiers.
+		publicationName = libpq.QuoteIdentifier(publicationName)
+	}
+	pluginArguments = append(pluginArguments, "publication_names "+libpq.QuoteLiteral(publicationName))
 
 	sql := fmt.Sprintf("START_REPLICATION SLOT %s LOGICAL %s (%s)", libpq.QuoteIdentifier(slotName), startLSN, strings.Join(pluginArguments, ","))
 	r.conn.Frontend().SendQuery(&pgproto3.Query{String: sql})

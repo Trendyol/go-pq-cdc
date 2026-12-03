@@ -1,0 +1,374 @@
+package snapshot
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/Trendyol/go-pq-cdc/config"
+	"github.com/Trendyol/go-pq-cdc/pq"
+	"github.com/Trendyol/go-pq-cdc/pq/message/format"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+)
+
+const (
+	onlineTimeout = 10 * time.Second
+	onlineRowCap  = 1 << 20
+	onlinePageCap = 4 << 20
+)
+
+// ErrOnlineBusy means a writer holds a conflicting lock; retry without pausing CDC.
+var ErrOnlineBusy = errors.New("online snapshot table is busy")
+
+// OnlineChunk contains the selected rows and the token shared by its LOW/HIGH markers.
+type OnlineChunk struct {
+	Schema, Table, Key, Token string
+	Rows                      []*format.Snapshot
+	Last                      bool
+}
+
+type onlineTable struct {
+	schema, name, key string
+	oid               uint32
+	upper, cursor     *int64
+}
+
+// Online owns the SQL connection and in-memory keyset cursor for one slot session.
+// Only the ordered replication processor uses it after OpenOnline.
+type Online struct {
+	conn        *pgx.Conn
+	tables      []onlineTable
+	slot, scope string
+	controlOID  uint32
+	chunkSize   int64
+	completed   bool
+	decoder     *DecoderCache
+}
+
+// OpenOnline admits the pre-provisioned scope after START_REPLICATION has acquired the slot.
+func OpenOnline(ctx context.Context, cfg config.Config, source *pq.IdentifySystemResult) (_ *Online, err error) {
+	ctx, cancel := context.WithTimeout(ctx, onlineTimeout)
+	defer cancel()
+	conn, err := pgx.Connect(ctx, cfg.DSN())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			_ = conn.Close(ctx)
+		}
+	}()
+	conn.PgConn().Frontend().SetMaxBodyLen(2 * onlineRowCap)
+
+	var version int
+	var primary bool
+	var timeline int32
+	err = conn.QueryRow(ctx, `
+		SELECT current_setting('server_version_num')::integer,
+		       NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean,
+		       CASE WHEN NOT pg_is_in_recovery()
+		       THEN ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::int END
+	`).Scan(&version, &primary, &timeline)
+	if err != nil || version < 140000 || !primary || source == nil || timeline != source.Timeline || cfg.Database != source.Database {
+		return nil, fmt.Errorf("online snapshot requires the same PostgreSQL 14+ writable primary for SQL and replication (SQL probe: %v)", err)
+	}
+	// Flush control writes locally, without waiting on this same replication
+	// reader if the primary also uses synchronous replication.
+	if _, err = conn.Exec(ctx, "SET synchronous_commit = local; SET default_transaction_isolation = 'read committed'"); err != nil {
+		return nil, err
+	}
+
+	o := &Online{conn: conn, slot: cfg.Slot.Name, chunkSize: cfg.Snapshot.ChunkSize, decoder: NewDecoderCache()}
+	if version >= 150000 {
+		var schemaPublication bool
+		err = conn.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM pg_publication_namespace n
+				JOIN pg_publication p ON p.oid = n.pnpubid WHERE p.pubname = $1)`, cfg.Publication.Name).Scan(&schemaPublication)
+		if err != nil {
+			return nil, err
+		}
+		if schemaPublication {
+			return nil, errors.New("online snapshot does not support schema-wide publications")
+		}
+	}
+	if err = o.loadTables(ctx, cfg); err != nil {
+		return nil, err
+	}
+	scope := sha256.New()
+	fmt.Fprintf(scope, "%q/%d/%q/%q/%d", source.SystemID, source.Timeline, source.Database, cfg.Publication.Name, o.controlOID)
+	for _, t := range o.tables {
+		fmt.Fprintf(scope, "/%q.%q:%d:%q", t.schema, t.name, t.oid, t.key)
+	}
+	o.scope = fmt.Sprintf("%x", scope.Sum(nil))
+	if err = o.admit(ctx); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+func (o *Online) loadTables(ctx context.Context, cfg config.Config) error {
+	var explicit bool
+	err := o.conn.QueryRow(ctx, `
+		SELECT NOT puballtables AND pubinsert AND pubupdate AND pubdelete AND pubtruncate
+		FROM pg_publication WHERE pubname = $1`, cfg.Publication.Name).Scan(&explicit)
+	if err != nil || !explicit {
+		return fmt.Errorf("online snapshot requires a publication with explicit tables and all four operations (catalog query: %v)", err)
+	}
+	// Schema publications, column lists, and row filters were added in PG15.
+	// Compare actual membership with explicit membership on all supported versions.
+	rows, err := o.conn.Query(ctx, `
+		SELECT n.nspname, c.relname, c.oid,
+		       pr.prrelid IS NOT NULL AND to_jsonb(pr)->>'prqual' IS NULL
+		                            AND to_jsonb(pr)->>'prattrs' IS NULL,
+		       c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relispartition
+		           AND NOT (c.relrowsecurity OR c.relforcerowsecurity)
+		           AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE c.oid IN (i.inhparent, i.inhrelid))
+		           AND NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attgenerated <> ''),
+		       c.relreplident::text,
+		       COALESCE((SELECT a.attname FROM pg_index i JOIN pg_attribute a
+		                 ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+		                 WHERE i.indrelid = c.oid AND i.indisprimary AND i.indnkeyatts = 1
+		                   AND a.atttypid IN (23, 20)), '')
+		FROM pg_publication_tables pt
+		JOIN pg_publication p ON p.pubname = pt.pubname
+		JOIN pg_namespace n ON n.nspname = pt.schemaname
+		JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename
+		LEFT JOIN pg_publication_rel pr ON pr.prpubid = p.oid AND pr.prrelid = c.oid
+		WHERE p.pubname = $1 ORDER BY n.nspname, c.relname`, cfg.Publication.Name)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	selected := make(map[[2]string]bool, len(cfg.Snapshot.Tables))
+	for _, t := range cfg.Snapshot.Tables {
+		selected[[2]string{t.Schema, t.Name}] = true
+	}
+	heartbeatFound := !cfg.IsHeartbeatEnabled()
+	for rows.Next() {
+		var t onlineTable
+		var fullPublication, ordinary bool
+		var identity string
+		if err := rows.Scan(&t.schema, &t.name, &t.oid, &fullPublication, &ordinary, &identity, &t.key); err != nil {
+			return err
+		}
+		if !fullPublication {
+			return fmt.Errorf("online snapshot requires an explicit whole-table publication entry for %s.%s", t.schema, t.name)
+		}
+		id := [2]string{t.schema, t.name}
+		if t.schema == "public" && t.name == "cdc_online_snapshot" {
+			if !ordinary || selected[id] {
+				return errors.New("online snapshot requires a dedicated ordinary control table, excluded from the scan")
+			}
+			o.controlOID = t.oid
+			continue
+		}
+		if cfg.IsHeartbeatEnabled() && t.schema == cfg.Heartbeat.Table.Schema && t.name == cfg.Heartbeat.Table.Name {
+			if selected[id] {
+				return errors.New("online snapshot cannot scan the heartbeat table")
+			}
+			heartbeatFound = true
+			continue
+		}
+		if len(cfg.Snapshot.Tables) != 0 && !selected[id] {
+			continue
+		}
+		if !ordinary || identity != "f" || t.key == "" {
+			return fmt.Errorf("online snapshot table %s.%s must be an ordinary logged table with a single integer primary key and REPLICA IDENTITY FULL", t.schema, t.name)
+		}
+		o.tables = append(o.tables, t)
+		delete(selected, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if o.controlOID == 0 || len(o.tables) == 0 || len(selected) != 0 {
+		return errors.New("online snapshot publication must contain the control table and all selected application tables")
+	}
+	if !heartbeatFound {
+		return errors.New("online snapshot publication is missing its configured heartbeat table")
+	}
+	return nil
+}
+
+func (o *Online) admit(ctx context.Context) error {
+	var storedScope string
+	var atInitial bool
+	err := o.conn.QueryRow(ctx, `
+		SELECT c.scope, c.completed, c.initial_lsn = s.confirmed_flush_lsn
+		FROM public.cdc_online_snapshot c
+		JOIN pg_replication_slots s ON s.slot_name = c.slot_name
+		WHERE c.slot_name = $1 AND s.active AND NOT s.temporary
+		  AND s.slot_type = 'logical' AND s.plugin = 'pgoutput' AND s.database = current_database()
+		  AND COALESCE(s.wal_status, '') NOT IN ('', 'lost')
+		  AND COALESCE((to_jsonb(s)->>'failover')::boolean, false) = false`,
+		o.slot).Scan(&storedScope, &o.completed, &atInitial)
+	if err != nil {
+		return fmt.Errorf("validate active online slot and provisioned control row: %w", err)
+	}
+	if storedScope == o.scope {
+		return nil
+	}
+	if storedScope != "" || o.completed || !atInitial {
+		return errors.New("online snapshot requires the original scope or a dedicated slot at its unused initial LSN")
+	}
+	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET scope = $1 WHERE slot_name = $2 AND scope = ''`, o.scope, o.slot)
+	return onlineUpdated(tag, err)
+}
+
+func (o *Online) Completed() bool                 { return o.completed }
+func (o *Online) ControlOID() uint32              { return o.controlOID }
+func (o *Online) Close(ctx context.Context) error { return o.conn.Close(ctx) }
+
+// Next writes LOW under a short writer fence, reads a bounded page after the
+// fence is released, then commits HIGH. Only a successful HIGH advances the cursor.
+func (o *Online) Next(ctx context.Context) (*OnlineChunk, error) {
+	if len(o.tables) == 0 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, onlineTimeout)
+	defer cancel()
+	t := &o.tables[0]
+	table := pgx.Identifier{t.schema, t.name}.Sanitize()
+	key := pgx.Identifier{t.key}.Sanitize()
+	chunk := &OnlineChunk{Schema: t.schema, Table: t.name, Key: t.key, Token: rand.Text()}
+	if err := o.low(ctx, table, chunk.Token); err != nil {
+		return nil, err
+	}
+	upper := t.upper
+	if upper == nil {
+		if err := o.conn.QueryRow(ctx, "SELECT max("+key+")::bigint FROM "+table).Scan(&upper); err != nil {
+			return nil, fmt.Errorf("find online snapshot upper key: %w", err)
+		}
+	}
+	last, done, err := o.readPage(ctx, chunk, table, key, upper, t.cursor)
+	if err != nil {
+		return nil, err
+	}
+	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET phase = 'high'
+		WHERE slot_name = $1 AND scope = $2 AND token = $3 AND phase = 'low' AND NOT completed`, o.slot, o.scope, chunk.Token)
+	if err := onlineUpdated(tag, err); err != nil {
+		return nil, fmt.Errorf("write online snapshot HIGH: %w", err)
+	}
+	t.upper, t.cursor = upper, last
+	if done {
+		o.tables = o.tables[1:]
+	}
+	chunk.Last = len(o.tables) == 0
+	return chunk, nil
+}
+
+func (o *Online) low(ctx context.Context, table, token string) error {
+	tx, err := o.conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		_ = tx.Rollback(cleanup)
+	}()
+	if _, err := tx.Exec(ctx, "LOCK TABLE ONLY "+table+" IN SHARE MODE NOWAIT"); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
+			return ErrOnlineBusy
+		}
+		return fmt.Errorf("lock online snapshot table %s: %w", table, err)
+	}
+	tag, err := tx.Exec(ctx, `UPDATE public.cdc_online_snapshot SET token = $1, phase = 'low'
+		WHERE slot_name = $2 AND scope = $3 AND NOT completed`, token, o.slot, o.scope)
+	if err := onlineUpdated(tag, err); err != nil {
+		return fmt.Errorf("write online snapshot LOW: %w", err)
+	}
+	return tx.Commit(ctx)
+}
+
+func (o *Online) readPage(ctx context.Context, c *OnlineChunk, table, key string, upper, cursor *int64) (*int64, bool, error) {
+	if upper == nil {
+		return nil, true, nil
+	}
+	query := "SELECT * FROM ONLY " + table + " WHERE " + key + " <= $1"
+	args := []any{pgx.QueryResultFormats{pgx.TextFormatCode}, *upper, o.chunkSize}
+	if cursor != nil {
+		query += " AND " + key + " > $3"
+		args = append(args, *cursor)
+	}
+	query += " ORDER BY " + key + " LIMIT $2"
+	rows, err := o.conn.Query(ctx, query, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	fields := rows.FieldDescriptions()
+	at := time.Now().UTC()
+	var last *int64
+	var used int
+	truncated := false
+	for rows.Next() {
+		var size int
+		raw := rows.RawValues()
+		for _, v := range raw {
+			size += len(v)
+		}
+		if size > onlineRowCap {
+			return nil, false, fmt.Errorf("online snapshot row in %s exceeds %d bytes", table, onlineRowCap)
+		}
+		if used+size > onlinePageCap {
+			truncated = true
+			break
+		}
+		used += size
+		data := make(map[string]any, len(fields))
+		for i, field := range fields {
+			var value any
+			if raw[i] != nil {
+				value, err = o.decoder.Get(field.DataTypeOID).Decode(o.conn.TypeMap(), raw[i])
+				if err != nil {
+					return nil, false, fmt.Errorf("decode online snapshot column %s: %w", field.Name, err)
+				}
+			}
+			data[field.Name] = value
+		}
+		var id int64
+		switch v := data[c.Key].(type) {
+		case int32:
+			id = int64(v)
+		case int64:
+			id = v
+		default:
+			return nil, false, fmt.Errorf("online snapshot key %s decoded as %T", c.Key, v)
+		}
+		last = &id
+		c.Rows = append(c.Rows, &format.Snapshot{
+			EventType: format.SnapshotEventTypeData, Schema: c.Schema, Table: c.Table, Data: data, ServerTime: at,
+		})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	done := !truncated && (int64(len(c.Rows)) < o.chunkSize || last != nil && *last == *upper)
+	return last, done, nil
+}
+
+// Complete records the durable END ACK, independently of slot feedback.
+func (o *Online) Complete(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, onlineTimeout)
+	defer cancel()
+	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET phase = 'complete', completed = true
+		WHERE slot_name = $1 AND scope = $2 AND NOT completed AND phase = 'high'`, o.slot, o.scope)
+	return onlineUpdated(tag, err)
+}
+
+func onlineUpdated(tag pgconn.CommandTag, err error) error {
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("online snapshot control row is missing or changed")
+	}
+	return nil
+}

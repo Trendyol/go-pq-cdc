@@ -354,7 +354,7 @@ func gatedWithReplica(t *testing.T, mode config.VisibilityFailMode, rows ...repl
 	g, _ := testReplicaGuard([]string{"standby1:5432"}, &dialer{conns: []*scriptedReplica{r}})
 	g.metric = gs.m
 	g.cfg = gs.s.config.VisibilityGuard
-	gs.s.replicas = g
+	gs.s.transactionGate.replicas = g
 	return gs, r
 }
 

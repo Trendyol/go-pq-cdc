@@ -34,7 +34,6 @@ type Snapshotter struct {
 	metadataConn       pq.Connection
 	keepaliveCancel    context.CancelFunc
 	typeMap            *pgtype.Map
-	decoderCache       *DecoderCache
 	connectionPool     *ConnectionPool
 	orderByCache       map[string]orderByCacheEntry
 	leafRoots          map[string]string // leaf "schema.name" -> configured root name; coordinator only
@@ -70,15 +69,11 @@ func New(ctx context.Context, snapshotConfig config.SnapshotConfig, tables publi
 		return nil, errors.Wrap(err, "create connection pool")
 	}
 
-	// Create decoder cache for efficient type decoding
-	decoderCache := NewDecoderCache()
-
 	return &Snapshotter{
 		dsn:             dsn,
 		metadataConn:    metadataConn,
 		healthcheckConn: healthcheckConn,
 		connectionPool:  connectionPool,
-		decoderCache:    decoderCache,
 		config:          snapshotConfig,
 		tables:          tables,
 		typeMap:         pgtype.NewMap(),
@@ -291,11 +286,14 @@ func (s *Snapshotter) stopSnapshotKeepalive() {
 	}
 }
 
-// decodeColumnData decodes PostgreSQL column data using cached decoder
-func (s *Snapshotter) decodeColumnData(data []byte, dataTypeOID uint32) (interface{}, error) {
-	// Use cached decoder (optimization: avoid reflection overhead)
-	decoder := s.decoderCache.Get(dataTypeOID)
-	return decoder.Decode(s.typeMap, data)
+// decodeColumnData decodes PostgreSQL column data using the snapshotter's typeMap.
+func (s *Snapshotter) decodeColumnData(data []byte, dataTypeOID uint32) (any, error) {
+	if s.typeMap != nil {
+		if dt, ok := s.typeMap.TypeForOID(dataTypeOID); ok {
+			return dt.Codec.DecodeValue(s.typeMap, dataTypeOID, pgtype.TextFormatCode, data)
+		}
+	}
+	return string(data), nil
 }
 
 // generateInstanceID generates a unique instance identifier

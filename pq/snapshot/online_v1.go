@@ -46,7 +46,6 @@ type Online struct {
 	controlOID  uint32
 	chunkSize   int64
 	completed   bool
-	decoder     *DecoderCache
 }
 
 // OpenOnline admits the pre-provisioned scope after START_REPLICATION has acquired the slot.
@@ -73,8 +72,14 @@ func OpenOnline(ctx context.Context, cfg config.Config, source *pq.IdentifySyste
 		       CASE WHEN NOT pg_is_in_recovery()
 		       THEN ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))::bit(32)::int END
 	`).Scan(&version, &primary, &timeline)
-	if err != nil || version < 140000 || !primary || source == nil || timeline != source.Timeline || cfg.Database != source.Database {
-		return nil, fmt.Errorf("online snapshot requires the same PostgreSQL 14+ writable primary for SQL and replication (SQL probe: %v)", err)
+	if err != nil {
+		return nil, fmt.Errorf("probe online snapshot primary: %w", err)
+	}
+	isSupportedPrimary := version >= 140000 && primary
+	isSameSource := source != nil && timeline == source.Timeline && cfg.Database == source.Database
+	if !isSupportedPrimary || !isSameSource {
+		err = errors.New("online snapshot requires the same PostgreSQL 14+ writable primary for SQL and replication")
+		return nil, err
 	}
 	// Flush control writes locally, without waiting on this same replication
 	// reader if the primary also uses synchronous replication.
@@ -82,7 +87,7 @@ func OpenOnline(ctx context.Context, cfg config.Config, source *pq.IdentifySyste
 		return nil, err
 	}
 
-	o := &Online{conn: conn, slot: cfg.Slot.Name, chunkSize: cfg.Snapshot.ChunkSize, decoder: NewDecoderCache()}
+	o := &Online{conn: conn, slot: cfg.Slot.Name, chunkSize: cfg.Snapshot.ChunkSize}
 	if version >= 150000 {
 		var schemaPublication bool
 		err = conn.QueryRow(ctx, `
@@ -115,8 +120,11 @@ func (o *Online) loadTables(ctx context.Context, cfg config.Config) error {
 	err := o.conn.QueryRow(ctx, `
 		SELECT NOT puballtables AND pubinsert AND pubupdate AND pubdelete AND pubtruncate
 		FROM pg_publication WHERE pubname = $1`, cfg.Publication.Name).Scan(&explicit)
-	if err != nil || !explicit {
-		return fmt.Errorf("online snapshot requires a publication with explicit tables and all four operations (catalog query: %v)", err)
+	if err != nil {
+		return fmt.Errorf("load online snapshot publication %q: %w", cfg.Publication.Name, err)
+	}
+	if !explicit {
+		return errors.New("online snapshot requires a publication with explicit tables and all four operations")
 	}
 	// Schema publications, column lists, and row filters were added in PG15.
 	// Compare actual membership with explicit membership on all supported versions.
@@ -325,7 +333,8 @@ func (o *Online) readPage(ctx context.Context, c *OnlineChunk, table, key string
 		for i, field := range fields {
 			var value any
 			if raw[i] != nil {
-				value, err = o.decoder.Get(field.DataTypeOID).Decode(o.conn.TypeMap(), raw[i])
+				decoder := TypeDecoder{oid: field.DataTypeOID}
+				value, err = decoder.Decode(o.conn.TypeMap(), raw[i])
 				if err != nil {
 					return nil, false, fmt.Errorf("decode online snapshot column %s: %w", field.Name, err)
 				}

@@ -162,7 +162,7 @@ func TestProcessLoopSkipsGateForNonTransactionalMessage(t *testing.T) {
 		commitLSN = ctx.CommitLSN
 		_ = ctx.Ack()
 	}).(*stream)
-	s.guard = guard
+	s.transactionGate = transactionGate{primary: guard, cfg: cfg.VisibilityGuard, metric: m}
 
 	// The reviewer's crash-loop sequence: more than one standalone message
 	// before the first BEGIN, with the guard enabled.

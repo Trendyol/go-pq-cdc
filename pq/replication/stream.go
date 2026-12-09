@@ -32,6 +32,16 @@ var (
 const (
 	StandbyStatusUpdateByteID = 'r'
 	streamShutdownTimeout     = 30 * time.Second
+	// sinkStallWarnInterval is how long one send may stay blocked on a full
+	// message channel before the sink warns, and the period between repeat
+	// warnings while it stays blocked.
+	sinkStallWarnInterval = 30 * time.Second
+	messageSinkStallMsg   = "postgres message sink is blocked on a full message channel, the consumer is not draining it; the listener or its downstream is slow or stuck"
+	messageSinkResumedMsg = "postgres message sink resumed"
+	// standbyStatusWriteTimeout bounds a single 34-byte status write. A peer
+	// that stops reading must not pin connMu (and with it Close) past the
+	// shutdown budget.
+	standbyStatusWriteTimeout = 5 * time.Second
 	postgresAdminShutdown     = "57P01"
 	postgresCrashShutdown     = "57P02"
 )
@@ -68,6 +78,20 @@ type Message struct {
 	commitLSN pq.LSN
 }
 
+// transactionScoped reports whether the message belongs to a transaction whose
+// visibility and replication the gate must certify before delivery.
+//
+// A non-transactional logical decoding message does not belong to one:
+// dispatchMessage delivers it with xid 0 and commitLSN 0 because
+// pg_logical_emit_message was called outside a transaction, and gate() rejects
+// that pair as "decoded without its BEGIN". The check is type-based rather than
+// field-based on purpose — a DML message that arrives with a zero xid is exactly
+// the case gate() must reject, so it stays transaction-scoped.
+func (m *Message) transactionScoped() bool {
+	logical, ok := m.message.(*format.LogicalDecodingMessage)
+	return !ok || logical.Flags&1 != 0
+}
+
 type Streamer interface {
 	Connect(ctx context.Context) error
 	Open(ctx context.Context) error
@@ -80,7 +104,7 @@ type Streamer interface {
 type stream struct {
 	metric              metric.Metric
 	conn                pq.Connection
-	transactionGate     *transactionGate
+	transactionGate     transactionGate
 	cancel              context.CancelFunc
 	system              *pq.IdentifySystemResult
 	relation            map[uint32]*format.Relation
@@ -88,26 +112,30 @@ type stream struct {
 	listenerFunc        ListenerFunc
 	sinkEnd             chan struct{}
 	processEnd          chan struct{}
+	statusUpdateEnd     chan struct{}
 	mu                  *sync.RWMutex
 	config              config.Config
 	lastXLogPos         pq.LSN
 	snapshotLSN         pq.LSN
 	confirmedXLogPos    pq.LSN
+	acked               atomic.Uint64 // messages acked at least once; in flight = messageBuffer.sent - acked
 	messageCloseOnce    sync.Once
-	connMu              sync.Mutex
+	connMu              sync.Mutex // serializes every use of conn, which has no locking of its own; see Close
 	closed              atomic.Bool
 	sinkStarted         atomic.Bool
 	processStarted      atomic.Bool
+	statusUpdateStarted atomic.Bool
+	statusUpdateFailed  atomic.Bool
 	openFromSnapshotLSN bool
 }
 
 func NewStream(dsn string, cfg config.Config, m metric.Metric, listenerFunc ListenerFunc) Streamer {
-	return &stream{
+	s := &stream{
 		conn:         pq.NewConnectionTemplate(dsn),
 		metric:       m,
 		config:       cfg,
 		relation:     make(map[uint32]*format.Relation),
-		messageCH:    make(chan *Message, 1000),
+		messageCH:    make(chan *Message, metric.MessageBufferCapacity),
 		listenerFunc: listenerFunc,
 		// lastXLogPos:0 is not magical, 0 means, create replication starts with confirmed_flush_lsn
 		// https://github.com/postgres/postgres/blob/master/src/include/access/xlogdefs.h#L28
@@ -115,11 +143,23 @@ func NewStream(dsn string, cfg config.Config, m metric.Metric, listenerFunc List
 		lastXLogPos: 0,
 		sinkEnd:     make(chan struct{}, 1),
 		processEnd:  make(chan struct{}, 1),
-		mu:          &sync.RWMutex{},
+
+		statusUpdateEnd: make(chan struct{}),
+		mu:              &sync.RWMutex{},
 	}
+	// messageCH is never reassigned, so the scrape-time read needs no lock.
+	// Some tests build a stream with a nil metric.
+	if m != nil {
+		m.SetMessageBufferSource(func() int { return len(s.messageCH) })
+	}
+	return s
 }
 
 func (s *stream) Connect(ctx context.Context) error {
+	// Close may run concurrently or later on another goroutine; see connMu.
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+
 	if err := s.conn.Connect(ctx); err != nil {
 		return errors.Wrap(err, "stream connection")
 	}
@@ -136,10 +176,12 @@ func (s *stream) Connect(ctx context.Context) error {
 }
 
 func (s *stream) Open(ctx context.Context) error {
-	return s.open(ctx, s.runDirect)
-}
+	// Held until Open returns, so Close sees the stream either opened (guards,
+	// cancel, started goroutines) or failed, never half-way. Nothing Open runs
+	// synchronously takes connMu; the goroutines it starts wait for it.
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
 
-func (s *stream) open(ctx context.Context, run streamRunner) error {
 	if s.conn.IsClosed() {
 		return ErrorNotConnected
 	}
@@ -159,29 +201,32 @@ func (s *stream) open(ctx context.Context, run streamRunner) error {
 		return err
 	}
 	s.transactionGate = gate
-
-	run(ctx)
+	s.runDirect(ctx)
 	return nil
 }
 
 func (s *stream) runDirect(ctx context.Context) {
+	s.sinkStarted.Store(true)
+	s.processStarted.Store(true)
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 
-	// Track this whole pipeline as one lifecycle operation.
-	// Close must cancel it and wait for its completion.
-	s.sinkStarted.Store(true)
-	s.processStarted.Store(true)
-
 	go s.sink(runCtx)
 	go s.process(runCtx)
+
+	// Postgres asks for a reply about every wal_sender_timeout/2 while it is
+	// still streaming, but the request travels behind the WAL already sent and
+	// only counts once the sink reads and answers it. A backlog that keeps the
+	// socket from draining can miss the deadline, so acknowledge on our own
+	// cadence instead of waiting for a read.
+	if s.config.StatusUpdateEvery() > 0 {
+		s.startStatusUpdateLoop(runCtx)
+	}
 
 	logger.Info("cdc stream started")
 }
 
 func (s *stream) setup(ctx context.Context) error {
-	replication := New(s.conn)
-
 	replicationStartLsn := s.lastXLogPos
 	if s.openFromSnapshotLSN {
 		snapshotLSN, err := s.fetchSnapshotLSN(ctx)
@@ -191,11 +236,7 @@ func (s *stream) setup(ctx context.Context) error {
 		replicationStartLsn = snapshotLSN
 	}
 
-	if err := replication.Start(s.config.Publication.Name, s.config.Slot.Name, replicationStartLsn, s.config.Slot.ProtoVersion); err != nil {
-		return err
-	}
-
-	if err := replication.Test(ctx); err != nil {
+	if err := s.startReplication(ctx, replicationStartLsn, false); err != nil {
 		return err
 	}
 
@@ -208,6 +249,25 @@ func (s *stream) setup(ctx context.Context) error {
 	return nil
 }
 
+// startReplication runs the startup exchange on the connection owned by the
+// caller. Online bootstrap uses the same exchange with streaming disabled.
+func (s *stream) startReplication(ctx context.Context, startLSN pq.LSN, online bool) error {
+	repl := New(s.conn)
+	if err := repl.startWithOptions(
+		s.config.Publication.Name,
+		s.config.Slot.Name,
+		startLSN,
+		StartOptions{
+			ProtoVersion:    s.config.Slot.ProtoVersion,
+			LogicalMessages: s.config.Slot.LogicalMessages,
+		},
+		online,
+	); err != nil {
+		return err
+	}
+	return repl.Test(ctx)
+}
+
 // messageBuffer manages a one-message look-ahead buffer.
 //
 // The last DML message in each transaction is held back so its WAL position
@@ -218,21 +278,79 @@ type messageBuffer struct {
 	pending   *Message
 	outCh     chan<- *Message
 	ctx       context.Context
+	sent      uint64 // messages handed to outCh; the sink goroutine owns it
 	xid       uint32 // current transaction, from Begin
+	inTx      bool   // between Begin and Commit; Begin itself is never delivered
 	commitLSN pq.LSN // current transaction's commit record, from Begin.FinalLSN
+
+	// stallWarnInterval overrides sinkStallWarnInterval when set. Tests use it.
+	stallWarnInterval time.Duration
+	// progress returns the stream's acked count and confirmed LSN for the stall
+	// warning. Nil when the buffer is not attached to a stream.
+	progress func() (acked uint64, confirmedLSN pq.LSN)
 }
 
+// send hands msg to outCh and reports whether it was delivered; false means ctx
+// was cancelled first. The fast path is a non-blocking send that allocates
+// nothing. Only a full channel reaches sendBlocked.
 func (b *messageBuffer) send(msg *Message) bool {
+	select {
+	case b.outCh <- msg:
+		b.sent++
+		return true
+	default:
+	}
+	return b.sendBlocked(msg)
+}
+
+// sendBlocked waits for room in outCh. Each stall interval it logs a warning;
+// if the send then succeeds, it logs once that the sink resumed.
+func (b *messageBuffer) sendBlocked(msg *Message) bool {
 	ctx := b.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	select {
-	case b.outCh <- msg:
-		return true
-	case <-ctx.Done():
-		return false
+	interval := b.stallWarnInterval
+	if interval <= 0 {
+		interval = sinkStallWarnInterval
 	}
+	start := time.Now()
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	warned := false
+	for {
+		select {
+		case b.outCh <- msg:
+			b.sent++
+			if warned {
+				logger.Info(messageSinkResumedMsg, "blocked", time.Since(start))
+			}
+			return true
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+			warned = true
+			b.warnStalled(time.Since(start))
+		}
+	}
+}
+
+// warnStalled logs the state of a send that has been blocked for the given
+// duration. buffered equal to capacity means the channel is full and the
+// consumer is the one not keeping up.
+func (b *messageBuffer) warnStalled(blocked time.Duration) {
+	var acked uint64
+	var confirmedLSN pq.LSN
+	if b.progress != nil {
+		acked, confirmedLSN = b.progress()
+	}
+	logger.Warn(messageSinkStallMsg,
+		"blocked", blocked,
+		"buffered", len(b.outCh),
+		"capacity", cap(b.outCh),
+		"sent", b.sent,
+		"acked", acked,
+		"confirmedLSN", confirmedLSN.String())
 }
 
 // flush emits the pending message (if any) with its original WAL position.
@@ -284,7 +402,6 @@ func (b *messageBuffer) buffer(msg *Message) {
 // how PostgreSQL's own logical replication worker handles streaming: it writes
 // to temporary storage and only applies on commit.
 type streamTxBuffer struct {
-	ctx  context.Context
 	txns map[uint32][]*Message
 	// subXacts records, per top-level XID, every sub-transaction XID in the
 	// order it first appeared together with the txns index of its first
@@ -300,11 +417,16 @@ type subXact struct {
 	index int
 }
 
-// startTx marks the beginning of a streaming chunk for the given XID.
+// startTx marks the beginning of a streaming chunk for the given XID. The XID
+// stays in txns until STREAM COMMIT or ABORT, rows or not, so the transaction
+// counts as open between its chunks.
 func (s *streamTxBuffer) startTx(xid uint32) {
 	if s.txns == nil {
 		s.txns = make(map[uint32][]*Message)
 		s.subXacts = make(map[uint32][]subXact)
+	}
+	if _, ok := s.txns[xid]; !ok {
+		s.txns[xid] = nil
 	}
 	s.activeXid = xid
 	s.streaming = true
@@ -339,10 +461,10 @@ func (s *streamTxBuffer) stopTx() {
 	s.streaming = false
 }
 
-// flushTx emits every accumulated message for the given XID through outCh.
+// flushTx emits every accumulated message for the given XID through send.
 // Every message is stamped with the commit LSN (known only at STREAM COMMIT);
 // the last message's WAL position is rewritten to the transaction-end LSN.
-func (s *streamTxBuffer) flushTx(xid uint32, outCh chan<- *Message, commitLSN, endLSN pq.LSN) {
+func (s *streamTxBuffer) flushTx(xid uint32, send func(*Message) bool, commitLSN, endLSN pq.LSN) {
 	s.streaming = false
 	msgs := s.txns[xid]
 	n := len(msgs)
@@ -357,13 +479,7 @@ func (s *streamTxBuffer) flushTx(xid uint32, outCh chan<- *Message, commitLSN, e
 				commitLSN: commitLSN,
 			}
 		}
-		ctx := s.ctx
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		select {
-		case outCh <- out:
-		case <-ctx.Done():
+		if !send(out) {
 			return
 		}
 	}
@@ -396,9 +512,9 @@ func (s *streamTxBuffer) abortTx(xid, subXid uint32) {
 func (s *stream) sink(ctx context.Context) {
 	logger.Info("postgres message sink started")
 
-	buf := &messageBuffer{outCh: s.messageCH}
+	buf := &messageBuffer{outCh: s.messageCH, progress: s.messageBufferProgress}
 	buf.ctx = ctx
-	streamBuf := &streamTxBuffer{ctx: ctx}
+	streamBuf := &streamTxBuffer{}
 	corrupted := s.sinkLoop(ctx, buf, streamBuf)
 	s.messageCloseOnce.Do(func() {
 		close(s.messageCH)
@@ -420,45 +536,10 @@ func (s *stream) sink(ctx context.Context) {
 	}
 }
 
-func (s *stream) receiveMessage(ctx context.Context) (rawMsg pgproto3.BackendMessage, ok bool, corrupted bool) {
-	msgCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), time.Now().Add(300*time.Millisecond))
-	// Hold connMu only for the read itself. ReceiveMessage's deferred Unwatch
-	// (which clears the socket deadline) has run by the time it returns, so the
-	// deadline-toggle window is fully contained here; releasing before the
-	// channel sends in handleXLogData keeps acks from blocking the sink and
-	// vice versa.
-	s.connMu.Lock()
-	rawMsg, err := s.conn.ReceiveMessage(msgCtx)
-	s.connMu.Unlock()
-	cancel()
-
-	if err != nil {
-		if s.closed.Load() {
-			logger.Info("stream stopped")
-			return nil, true, false
-		}
-		if handleReplicationConnectionTermination(err) {
-			// Connection is gone while we are still running. Close and panic
-			// so the process restarts with a fresh replication connection.
-			return nil, true, true
-		}
-		if pgconn.Timeout(err) {
-			if s.LoadXLogPos() > 0 {
-				if err = s.sendStandbyStatusUpdate(ctx); err != nil {
-					if !handleReplicationConnectionTermination(err) {
-						logger.Error("send stand by status update", "error", err)
-					}
-					return nil, true, true
-				}
-				logger.Debug("send stand by status update")
-			}
-			return nil, false, false
-		}
-		logger.Error("receive message error", "error", err)
-		return nil, true, true
-	}
-
-	return rawMsg, true, false
+// messageBufferProgress is read by the sink's stall warning on the sink
+// goroutine. acked is atomic, and the confirmed LSN takes s.mu only for a read.
+func (s *stream) messageBufferProgress() (uint64, pq.LSN) {
+	return s.acked.Load(), s.LoadConfirmedXLogPos()
 }
 
 // sinkLoop reads raw replication messages and dispatches them until the
@@ -466,6 +547,12 @@ func (s *stream) receiveMessage(ctx context.Context) (rawMsg pgproto3.BackendMes
 // connection is in a corrupted state and the caller should panic.
 func (s *stream) sinkLoop(ctx context.Context, buf *messageBuffer, streamBuf *streamTxBuffer) (corrupted bool) {
 	for {
+		// A failed periodic status write cancels the stream, but the read below
+		// deliberately ignores ctx. Without this check the sink would keep
+		// reading and discard every event against a dead protocol position.
+		if s.statusUpdateFailed.Load() {
+			return true
+		}
 		rawMsg, ok, corrupted := s.receiveMessage(ctx)
 		if !ok {
 			continue
@@ -479,21 +566,68 @@ func (s *stream) sinkLoop(ctx context.Context, buf *messageBuffer, streamBuf *st
 			continue
 		}
 
-		if ok := s.handlePayload(ctx, buf, streamBuf, payload); !ok {
+		if !s.handlePayload(ctx, buf, streamBuf, payload) {
 			return true
 		}
 	}
 }
 
-func (s *stream) handlePayload(ctx context.Context, buf *messageBuffer, streamBuf *streamTxBuffer, copyData *pgproto3.CopyData) (ok bool) {
-	switch copyData.Data[0] {
+// receiveMessage returns ok=false on a successful idle poll. A nil message
+// with ok=true stops the sink; corrupted distinguishes failure from shutdown.
+func (s *stream) receiveMessage(ctx context.Context) (rawMsg pgproto3.BackendMessage, ok, corrupted bool) {
+	rawMsg, err := s.readMessage(context.WithoutCancel(ctx))
+	switch {
+	case err == nil:
+		return rawMsg, true, false
+	case s.closed.Load():
+		logger.Info("stream stopped")
+		return nil, true, false
+	case handleReplicationConnectionTermination(err):
+		return nil, true, true
+	case pgconn.Timeout(err):
+		if s.LoadXLogPos() == 0 {
+			return nil, false, false
+		}
+		if err := s.sendRunStandbyStatusUpdate(ctx); err != nil {
+			if !handleReplicationConnectionTermination(err) {
+				logger.Error("send standby status update", "error", err)
+			}
+			return nil, true, true
+		}
+		logger.Debug("sent standby status update")
+		return nil, false, false
+	default:
+		logger.Error("receive message error", "error", err)
+		return nil, true, true
+	}
+}
+
+func (s *stream) readMessage(ctx context.Context) (pgproto3.BackendMessage, error) {
+	readCtx, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	// Serialize the read and its socket deadline, not downstream processing.
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	return s.conn.ReceiveMessage(readCtx)
+}
+
+func (s *stream) handlePayload(
+	ctx context.Context,
+	buf *messageBuffer,
+	streamBuf *streamTxBuffer,
+	payload *pgproto3.CopyData,
+) bool {
+	if len(payload.Data) == 0 {
+		return true
+	}
+	switch payload.Data[0] {
 	case message.PrimaryKeepaliveMessageByteID:
-		if err := s.handleKeepalive(ctx, copyData.Data[1:]); err != nil {
+		if err := s.handleKeepalive(ctx, payload.Data[1:], buf, streamBuf); err != nil {
 			handleReplicationConnectionTermination(err)
 			return false
 		}
 	case message.XLogDataByteID:
-		s.handleXLogData(copyData.Data[1:], buf, streamBuf)
+		s.handleXLogData(payload.Data[1:], buf, streamBuf)
 	}
 	return true
 }
@@ -520,7 +654,7 @@ func (s *stream) extractPayload(rawMsg pgproto3.BackendMessage) (*pgproto3.CopyD
 // handleKeepalive processes a primary keepalive message, updating the WAL
 // position and responding with a standby status update when requested.
 // A non-nil return signals a corrupted connection.
-func (s *stream) handleKeepalive(ctx context.Context, data []byte) error {
+func (s *stream) handleKeepalive(ctx context.Context, data []byte, buf *messageBuffer, streamBuf *streamTxBuffer) error {
 	pkm, err := format.NewPrimaryKeepaliveMessage(data)
 	if err != nil {
 		logger.Error("decode primary keepalive message", "error", err)
@@ -530,10 +664,23 @@ func (s *stream) handleKeepalive(ctx context.Context, data []byte) error {
 	if pkm.ServerWALEnd > 0 {
 		s.UpdateXLogPos(pkm.ServerWALEnd)
 		logger.Debug("updated xlog position from keepalive", "serverWALEnd", pkm.ServerWALEnd.String())
+
+		// The walsender decodes in WAL order: every transaction that committed
+		// below ServerWALEnd has already been sent. Confirm it, as PostgreSQL's
+		// apply worker does, only when none of that is still held here: no open
+		// regular or streamed transaction, an empty look-ahead, and every
+		// message sent to messageCH acked (counted at the send, so queued ones
+		// count too). Only this goroutine sends, so the check cannot go stale.
+		// ctx is the context the buffers send on: once it is cancelled a send
+		// can fail and lose its message without a trace, so stop confirming.
+		if ctx.Err() == nil && !buf.inTx && buf.pending == nil &&
+			len(streamBuf.txns) == 0 && buf.sent == s.acked.Load() {
+			s.UpdateConfirmedXLogPos(pkm.ServerWALEnd)
+		}
 	}
 
 	if pkm.ReplyRequested {
-		if err = s.sendStandbyStatusUpdate(ctx); err != nil {
+		if err = s.sendRunStandbyStatusUpdate(ctx); err != nil {
 			logger.Error("standby status update", "error", err)
 			return err
 		}
@@ -560,16 +707,26 @@ func (s *stream) handleXLogData(data []byte, buf *messageBuffer, streamBuf *stre
 	)
 
 	s.UpdateXLogPos(xld.ServerWALEnd)
-	s.metric.SetCDCLatency(time.Now().UTC().Sub(xld.ServerTime).Nanoseconds())
-
-	decodedMsg, err := message.New(xld.WALData, streamBuf.streaming, xld.ServerTime, s.relation)
-	if err != nil || decodedMsg == nil {
-		logger.Debug("wal data message parsing error", "error", err)
+	decodedMsg, err := s.decodeXLogData(xld, streamBuf.streaming)
+	if err != nil {
+		logger.Warn("wal data message parsing error, message dropped", "error", err, "walStart", xld.WALStart)
 		return
 	}
+	if decodedMsg == nil {
+		return
+	}
+	s.dispatchMessage(decodedMsg, xld, buf, streamBuf)
+}
 
-	// add LSN to insert/update/delete messages
-	switch m := decodedMsg.(type) {
+// decodeXLogData shares relation decoding and DML metadata without advancing
+// either WAL position; bootstrap and regular CDC update those differently.
+func (s *stream) decodeXLogData(xld XLogData, streaming bool) (any, error) {
+	s.metric.SetCDCLatency(time.Since(xld.ServerTime).Nanoseconds())
+	decoded, err := message.New(xld.WALData, streaming, xld.ServerTime, s.relation)
+	if err != nil {
+		return nil, err
+	}
+	switch m := decoded.(type) {
 	case *format.Insert:
 		m.LSN = xld.WALStart
 	case *format.Update:
@@ -578,7 +735,7 @@ func (s *stream) handleXLogData(data []byte, buf *messageBuffer, streamBuf *stre
 		m.LSN = xld.WALStart
 	}
 
-	s.dispatchMessage(decodedMsg, xld, buf, streamBuf)
+	return decoded, nil
 }
 
 // dispatchMessage routes a decoded logical replication event to the correct
@@ -594,14 +751,37 @@ func (s *stream) handleXLogData(data []byte, buf *messageBuffer, streamBuf *stre
 // (whole transaction or, for a sub-transaction abort, only its own changes).
 // This prevents uncommitted data from being delivered.
 func (s *stream) dispatchMessage(decodedMsg any, xld XLogData, buf *messageBuffer, streamBuf *streamTxBuffer) {
+	// A non-transactional logical decoding message belongs to no transaction.
+	// Deliver it straight to the consumer instead of the one-message
+	// look-ahead, which would only release it on the next record and drop it
+	// outright when a BEGIN follows. xid and commitLSN stay zero so the
+	// consumer does not inherit the identity of a transaction this message is
+	// not part of; processLoop skips the visibility gate for those.
+	if m, ok := decodedMsg.(*format.LogicalDecodingMessage); ok && m.Flags&1 == 0 && !streamBuf.streaming {
+		// Deliver now, but confirm nothing while a streamed transaction still
+		// holds rows at positions below this record: a confirmation promises the
+		// server that everything below it has been handled, and those rows exist
+		// only in this process. 0 is a no-op for the confirmed position, which
+		// only moves forward; the transaction's end-of-transaction ack, or the
+		// next idle keepalive if it ends without one, covers this message.
+		walStart := int64(0)
+		if len(streamBuf.txns) == 0 {
+			walStart = int64(xld.WALStart)
+		}
+		buf.send(&Message{message: m, walStart: walStart})
+		return
+	}
+
 	switch msg := decodedMsg.(type) {
 	case *format.Begin:
 		buf.discard()
 		buf.xid = msg.Xid
 		buf.commitLSN = msg.FinalLSN
+		buf.inTx = true
 
 	case *format.Commit:
 		buf.flushWithLSN(msg.TransactionEndLSN)
+		buf.inTx = false
 
 	case *format.StreamStart:
 		// Beginning of a streaming chunk – DML events that follow belong
@@ -614,7 +794,7 @@ func (s *stream) dispatchMessage(decodedMsg any, xld XLogData, buf *messageBuffe
 
 	case *format.StreamCommit:
 		// Final commit of a streamed transaction – emit all messages for this XID.
-		streamBuf.flushTx(msg.Xid, buf.outCh, msg.CommitLSN, msg.TransactionEndLSN)
+		streamBuf.flushTx(msg.Xid, buf.send, msg.CommitLSN, msg.TransactionEndLSN)
 
 	case *format.StreamAbort:
 		// Whole transaction (SubXid == Xid) or a single sub-transaction
@@ -652,6 +832,8 @@ func messageXid(msg any) uint32 {
 		return m.XID
 	case *format.Relation:
 		return m.XID
+	case *format.LogicalDecodingMessage:
+		return m.XID
 	}
 	return 0
 }
@@ -685,6 +867,8 @@ func (s *stream) process(ctx context.Context) {
 // never requests two_phase. The gate therefore only waits for the commit to
 // become visible, never for it to happen.
 func (s *stream) processLoop(ctx context.Context) error {
+	var progress deliveryProgress
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -699,10 +883,9 @@ func (s *stream) processLoop(ctx context.Context) error {
 				continue
 			}
 
-			if err := s.processMessage(ctx, msg); err != nil {
+			if err := s.processMessage(ctx, msg, &progress); err != nil {
 				if ctx.Err() != nil {
-					// Shutting down mid-wait: the message remains unacknowledged
-					// and is redelivered after restart.
+					// The uncertified message stays unacked and is replayed.
 					logger.Info("postgres message process stopped")
 					return nil
 				}
@@ -712,40 +895,44 @@ func (s *stream) processLoop(ctx context.Context) error {
 	}
 }
 
-// processMessage acknowledges heartbeats or gates and dispatches data messages.
-// If gating fails, the message is neither acknowledged nor dispatched.
-func (s *stream) processMessage(ctx context.Context, msg *Message) error {
+// deliveryProgress tracks listener coverage in delivery order, not WAL order.
+// Only the processor increments delivered; listeners may ACK asynchronously.
+type deliveryProgress struct {
+	delivered    uint64
+	ackedThrough atomic.Uint64
+}
 
-	// Ack advances only the in-memory confirmed position.
-	// The sink loop flushes standby status updates to Postgres.
-	// Keep the existing detailed performance comment here.
-	ackFunc := func() error {
-		s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
+func (s *stream) processMessage(ctx context.Context, msg *Message, progress *deliveryProgress) error {
+	if s.isHeartbeatMessage(msg.message) {
+		s.ackHeartbeat(ctx, msg, progress.ackedThrough.Load() >= progress.delivered)
 		return nil
 	}
-
-	// heartbeat messages skips gating and dispatching to listener
-	if s.isHeartbeatMessage(msg.message) {
-		if err := ackFunc(); err != nil {
-			logger.Error("heartbeat auto-ack failed", "error", err)
-		}
-		return nil // Heartbeat handled; do not gate or dispatch it.
+	// Relations carry no rows and need no ACK of their own, but their ACK
+	// covers earlier messages, as does any ACK of the last message of a batch.
+	if _, ok := msg.message.(*format.Relation); !ok {
+		progress.delivered++
 	}
-
-	if s.transactionGate != nil {
+	seq := progress.delivered
+	if msg.transactionScoped() {
 		if err := s.transactionGate.Wait(ctx, msg.xid, msg.commitLSN); err != nil {
 			return err
 		}
 	}
-
-	s.dispatchToListener(ctx, msg, ackFunc)
+	// The sink and periodic status updater flush the in-memory position.
+	var acked atomic.Bool
+	s.dispatchToListener(ctx, msg, func() error {
+		s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
+		storeMax(&progress.ackedThrough, seq)
+		if acked.CompareAndSwap(false, true) {
+			s.acked.Add(1)
+		}
+		return nil
+	})
 	return nil
 }
 
-// dispatchToListener sends the message to listenerFunc while intentionally incrementing metrics
-// to prevent accidental message dispatching without metrics update.
-// The caller must provide ackFunc to acknowledge msg. The function passes
-// ackFunc to the listener through ListenerContext.Ack; it does not call it.
+// dispatchToListener delivers a message and records its metrics. The caller
+// supplies the ACK policy, which differs between bootstrap and regular CDC.
 func (s *stream) dispatchToListener(ctx context.Context, msg *Message, ackFunc func() error) {
 	lCtx := &ListenerContext{
 		Context:   ctx,
@@ -754,7 +941,6 @@ func (s *stream) dispatchToListener(ctx context.Context, msg *Message, ackFunc f
 		Xid:       msg.xid,
 		CommitLSN: msg.commitLSN,
 	}
-
 	switch lCtx.Message.(type) {
 	case *format.Insert:
 		s.metric.InsertOpIncrement(1)
@@ -762,11 +948,45 @@ func (s *stream) dispatchToListener(ctx context.Context, msg *Message, ackFunc f
 		s.metric.DeleteOpIncrement(1)
 	case *format.Update:
 		s.metric.UpdateOpIncrement(1)
+	case *format.LogicalDecodingMessage:
+		s.metric.LogicalMessageIncrement(1)
 	}
-
-	start := time.Now().UTC()
+	start := time.Now()
 	s.listenerFunc(lCtx)
 	s.metric.SetProcessLatency(time.Since(start).Nanoseconds())
+}
+
+// ackHeartbeat stands in for the listener's Ack on a heartbeat message, which
+// is never delivered. It always counts the message as acked, so the keepalive's
+// sent == acked check stays balanced, but it confirms the heartbeat's position
+// only when covered, so that a restart never makes the server skip messages the
+// listener still holds, such as a bulk connector's unflushed batch. Covered
+// means the most recently delivered message, Relations aside, has been acked,
+// directly or through a later Ack, which by contract covers everything
+// delivered before it. The rule follows delivery order, not positions: an Ack
+// moves the confirmed position only to its own message's walStart, and not at
+// all for a message delivered with walStart 0.
+//
+// covered cannot go stale: delivered only changes on this goroutine, which is
+// here, and ackedThrough only grows. A sink send that gives up on a cancelled
+// ctx drops its message without a trace, so a heartbeat taken after the
+// cancellation does not confirm. If ctx is still live here, everything before
+// the heartbeat was sent before any later cancellation.
+func (s *stream) ackHeartbeat(ctx context.Context, msg *Message, covered bool) {
+	if covered && ctx.Err() == nil {
+		s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
+	}
+	s.acked.Add(1)
+}
+
+// storeMax raises v to n unless it already holds n or more.
+func storeMax(v *atomic.Uint64, n uint64) {
+	for {
+		cur := v.Load()
+		if cur >= n || v.CompareAndSwap(cur, n) {
+			return
+		}
+	}
 }
 
 func (s *stream) isHeartbeatMessage(msg any) bool {
@@ -809,7 +1029,10 @@ func (s *stream) Close(ctx context.Context) error {
 	// Close the PostgreSQL socket before waiting on the goroutines. A listener
 	// callback is synchronous and may be blocked outside this package; waiting
 	// for it before closing the socket can leave the walsender connection open
-	// for the whole shutdown timeout.
+	// for the whole shutdown timeout. Every writer bounds its write with
+	// standbyStatusWriteTimeout. Connect and Open hold this lock for their whole
+	// startup exchange, so a Close during startup waits for that step to finish
+	// and a Close after a failed startup is ordered after everything it did.
 	s.connMu.Lock()
 	if !s.conn.IsClosed() {
 		s.flushFinalStandbyStatusUpdateLocked(ctx)
@@ -840,11 +1063,20 @@ func (s *stream) Close(ctx context.Context) error {
 		}
 	}
 
-	// Close the gate after waiting for the process goroutine and its polls.
-	if s.transactionGate != nil {
-		if err := s.transactionGate.Close(ctx); err != nil {
-			errs = append(errs, err)
+	if s.statusUpdateStarted.Load() {
+		select {
+		case <-s.statusUpdateEnd:
+			logger.Info("postgres standby status update loop stopped")
+		case <-ctx.Done():
+			logger.Warn("timed out waiting for standby status update loop", "error", ctx.Err())
+			errs = append(errs, errors.Wrap(ctx.Err(), "wait for standby status update loop"))
 		}
+	}
+
+	// Only the process goroutine uses the guard connection; close it after that
+	// goroutine has stopped so the close never races an in-flight poll.
+	if err := s.transactionGate.close(ctx); err != nil {
+		errs = append(errs, err)
 	}
 
 	return goerrors.Join(errs...)
@@ -956,8 +1188,8 @@ func (s *stream) fetchSnapshotLSN(ctx context.Context) (pq.LSN, error) {
 			defer conn.Close(ctx)
 
 			query := fmt.Sprintf(`
-				SELECT snapshot_lsn, completed 
-				FROM cdc_snapshot_job 
+				SELECT snapshot_lsn, completed
+				FROM cdc_snapshot_job
 				WHERE slot_name = '%s'
 			`, s.config.Slot.Name)
 
@@ -1012,15 +1244,98 @@ func (s *stream) fetchSnapshotLSN(ctx context.Context) (pq.LSN, error) {
 	return snapshotLSN, nil
 }
 
+// writeDeadliner is implemented by pq.connection, which exposes its socket.
+// Fakes used in tests may omit it; the write then stays unbounded.
+type writeDeadliner interface {
+	SetWriteDeadline(t time.Time) error
+}
+
 // sendStandbyStatusUpdate writes a standby status update under connMu so it can
 // never overlap the sink loop's ReceiveMessage, which toggles the connection's
 // socket deadline. Every status-update write — idle keepalive, reply-on-request,
-// and consumer Ack — must go through here rather than calling
-// SendStandbyStatusUpdate directly. See the connMu field comment.
+// periodic timer, and final shutdown update — must go through here rather than
+// calling SendStandbyStatusUpdate directly. See the connMu field comment.
 func (s *stream) sendStandbyStatusUpdate(ctx context.Context) error {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
+	return s.writeStandbyStatusUpdate(ctx)
+}
+
+// sendRunStandbyStatusUpdate acknowledges on behalf of the stream's run
+// context. That context's deadline bounds the stream's lifetime, not a single
+// 34-byte write: applying it here would turn an expiring run context into an
+// i/o timeout that the sink reports as a corrupted connection. Only the
+// shutdown update, which runs under Close's context, is bounded by the caller.
+func (s *stream) sendRunStandbyStatusUpdate(ctx context.Context) error {
+	return s.sendStandbyStatusUpdate(context.WithoutCancel(ctx))
+}
+
+// writeStandbyStatusUpdate performs the write with a bounded socket deadline.
+// The caller must hold connMu.
+func (s *stream) writeStandbyStatusUpdate(ctx context.Context) error {
+	if d, ok := s.conn.(writeDeadliner); ok {
+		deadline := time.Now().Add(standbyStatusWriteTimeout)
+		if ctxDeadline, hasDeadline := ctx.Deadline(); hasDeadline && ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+		if err := d.SetWriteDeadline(deadline); err != nil {
+			return errors.Wrap(err, "set standby status write deadline")
+		}
+		defer func() {
+			_ = d.SetWriteDeadline(time.Time{})
+		}()
+	}
 	return SendStandbyStatusUpdate(ctx, s.conn, uint64(s.LoadXLogPos()), uint64(s.LoadConfirmedXLogPos()))
+}
+
+// startStatusUpdateLoop runs the periodic acknowledger and closes
+// statusUpdateEnd when it returns, so Close can join it.
+func (s *stream) startStatusUpdateLoop(ctx context.Context) {
+	s.statusUpdateStarted.Store(true)
+	go func() {
+		defer close(s.statusUpdateEnd)
+		s.statusUpdateLoop(ctx)
+	}()
+}
+
+// statusUpdateLoop acknowledges the primary on a fixed cadence without waiting
+// for a read. The sink-loop reply paths only run when the sink reaches the
+// socket, and a reply-requested keepalive sits behind the WAL already sent, so
+// a backlog that keeps the socket from draining can miss wal_sender_timeout
+// (the request arrives around wal_sender_timeout/2). A write failure cancels
+// the stream: a timed-out or partial write leaves the protocol position
+// unusable, and the sink turns statusUpdateFailed into a restart.
+func (s *stream) statusUpdateLoop(ctx context.Context) {
+	interval := s.config.StatusUpdateEvery()
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			// Nothing received yet: the update would carry a zero position.
+			if s.closed.Load() || s.LoadXLogPos() == 0 {
+				continue
+			}
+			if err := s.sendRunStandbyStatusUpdate(ctx); err != nil {
+				if s.closed.Load() || ctx.Err() != nil {
+					return
+				}
+				logger.Error("periodic standby status update failed, restarting the stream", "error", err)
+				s.statusUpdateFailed.Store(true)
+				if s.cancel != nil {
+					s.cancel()
+				}
+				return
+			}
+			logger.Debug("periodic standby status update sent")
+		}
+	}
 }
 
 // flushFinalStandbyStatusUpdateLocked sends the final confirmed position.
@@ -1029,7 +1344,7 @@ func (s *stream) flushFinalStandbyStatusUpdateLocked(ctx context.Context) {
 	if s.LoadConfirmedXLogPos() == 0 {
 		return
 	}
-	if err := SendStandbyStatusUpdate(ctx, s.conn, uint64(s.LoadXLogPos()), uint64(s.LoadConfirmedXLogPos())); err != nil {
+	if err := s.writeStandbyStatusUpdate(ctx); err != nil {
 		logger.Warn("final standby status update failed, updates may duplicate on restart", "error", err)
 		return
 	}

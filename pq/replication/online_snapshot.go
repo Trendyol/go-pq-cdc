@@ -13,10 +13,14 @@ import (
 	"github.com/Trendyol/go-pq-cdc/pq/message/format"
 	"github.com/Trendyol/go-pq-cdc/pq/message/tuple"
 	"github.com/Trendyol/go-pq-cdc/pq/snapshot"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 )
 
-const onlineAckTimeout = 30 * time.Second
+const (
+	onlineAckTimeout = 30 * time.Second
+	onlineLockRetry  = 100 * time.Millisecond
+)
 
 // onlineProcessor reads and delivers one event at a time during bootstrap. It
 // stops after final HIGH's COMMIT, without reading ahead of the normal sink.
@@ -30,7 +34,7 @@ type onlineProcessor struct {
 	done      bool
 }
 
-func (p *onlineProcessor) run(ctx context.Context) error {
+func (p *onlineProcessor) sinkLoop(ctx context.Context) error {
 	if p.snapshot.Completed() {
 		return nil
 	}
@@ -41,21 +45,22 @@ func (p *onlineProcessor) run(ctx context.Context) error {
 	}
 	var retryAt time.Time
 	for !p.done && ctx.Err() == nil {
-		if p.window == nil && p.xid == 0 && !time.Now().Before(retryAt) {
+		canReadChunk := p.window == nil && p.xid == 0
+		if canReadChunk && !time.Now().Before(retryAt) {
 			err := p.readChunk(ctx)
 			if errors.Is(err, snapshot.ErrOnlineBusy) {
 				// Retry between transactions without blocking CDC on the lock.
-				retryAt = time.Now().Add(100 * time.Millisecond)
+				retryAt = time.Now().Add(onlineLockRetry)
 			} else if err != nil {
 				return err
 			}
 		}
-		raw, ok, _ := p.stream.receiveMessage(ctx)
-		if !ok {
-			continue
+		raw, err := p.readMessage(ctx)
+		if err != nil {
+			return err
 		}
 		if raw == nil {
-			return errors.New("online snapshot replication connection stopped")
+			continue // Read timed out; retry the chunk or poll for WAL again.
 		}
 		if _, notice := raw.(*pgproto3.NoticeResponse); notice {
 			continue
@@ -64,11 +69,28 @@ func (p *onlineProcessor) run(ctx context.Context) error {
 		if !ok || len(frame.Data) == 0 {
 			return fmt.Errorf("invalid online replication frame %T", raw)
 		}
-		if err := p.readFrame(ctx, frame.Data); err != nil {
+		if err := p.handlePayload(ctx, frame.Data); err != nil {
 			return err
 		}
 	}
 	return ctx.Err()
+}
+
+func (p *onlineProcessor) readMessage(ctx context.Context) (pgproto3.BackendMessage, error) {
+	raw, err := p.stream.readMessage(ctx)
+	if err == nil {
+		return raw, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !pgconn.Timeout(err) {
+		return nil, fmt.Errorf("receive online snapshot WAL: %w", err)
+	}
+	if p.stream.LoadXLogPos() == 0 {
+		return nil, nil
+	}
+	return nil, p.stream.sendStandbyStatusUpdate(ctx)
 }
 
 func (p *onlineProcessor) readChunk(ctx context.Context) error {
@@ -83,7 +105,7 @@ func (p *onlineProcessor) readChunk(ctx context.Context) error {
 	return err
 }
 
-func (p *onlineProcessor) readFrame(ctx context.Context, data []byte) error {
+func (p *onlineProcessor) handlePayload(ctx context.Context, data []byte) error {
 	switch data[0] {
 	case message.PrimaryKeepaliveMessageByteID:
 		keepalive, err := format.NewPrimaryKeepaliveMessage(data[1:])
@@ -100,47 +122,41 @@ func (p *onlineProcessor) readFrame(ctx context.Context, data []byte) error {
 	if err != nil {
 		return err
 	}
-	p.stream.metric.SetCDCLatency(time.Since(xld.ServerTime).Nanoseconds())
-	decoded, err := message.New(xld.WALData, false, xld.ServerTime, p.stream.relation)
-	if errors.Is(err, message.ErrorByteNotSupported) && onlineMetadata(xld.WALData) {
-		return nil
-	}
+	decoded, err := p.stream.decodeXLogData(xld, false)
 	if err != nil {
 		return fmt.Errorf("decode online snapshot WAL: %w", err)
+	}
+	if decoded == nil {
+		if onlineMetadata(xld.WALData) {
+			return nil
+		}
+		return errors.New("invalid online replication metadata")
 	}
 	switch m := decoded.(type) {
 	case *format.Begin:
 		if p.xid != 0 || m.Xid == 0 || m.FinalLSN == 0 {
-			return errors.New("invalid BEGIN in online snapshot")
+			return errors.New("invalid begin in online snapshot")
 		}
 		p.xid, p.commitLSN = m.Xid, m.FinalLSN
 		return nil
 	case *format.Commit:
 		if p.xid == 0 || m.CommitLSN != p.commitLSN || m.TransactionEndLSN <= m.CommitLSN {
-			return errors.New("invalid COMMIT in online snapshot")
+			return errors.New("invalid commit in online snapshot")
 		}
 		p.xid, p.commitLSN = 0, 0
 	case *format.StreamStart, *format.StreamStop, *format.StreamCommit, *format.StreamAbort:
 		return errors.New("unexpected streamed transaction in online snapshot")
 	default:
-		if p.xid == 0 || decoded == nil {
+		if p.xid == 0 {
 			return errors.New("online snapshot received a change outside a transaction")
 		}
-		switch m := decoded.(type) {
-		case *format.Insert:
-			m.LSN = xld.WALStart
-		case *format.Update:
-			m.LSN = xld.WALStart
-		case *format.Delete:
-			m.LSN = xld.WALStart
-		}
 	}
-	return p.process(ctx, &Message{
-		message: decoded, walStart: int64(xld.WALStart), xid: p.xid, commitLSN: p.commitLSN,
+	return p.processMessage(ctx, &Message{
+		message: decoded, xid: p.xid, commitLSN: p.commitLSN,
 	})
 }
 
-func (p *onlineProcessor) process(ctx context.Context, msg *Message) error {
+func (p *onlineProcessor) processMessage(ctx context.Context, msg *Message) error {
 	if commit, ok := msg.message.(*format.Commit); ok {
 		return p.commit(ctx, commit)
 	}
@@ -206,19 +222,24 @@ func (p *onlineProcessor) commit(ctx context.Context, msg *format.Commit) error 
 		if !p.window.open {
 			return errors.New("online snapshot HIGH arrived without LOW")
 		}
-		for i, row := range p.window.chunk.Rows {
+		rows := p.window.chunk.Rows
+		last := len(rows) - 1
+		for last >= 0 && rows[last] == nil {
+			last--
+		}
+		for i, row := range rows {
 			if row == nil { // Evicted by a committed change.
 				continue
 			}
 			row.LSN = msg.CommitLSN
-			row.IsLast = i == p.window.last && p.window.chunk.Last
+			row.IsLast = i == last && p.window.chunk.Last
 			if err := p.deliver(ctx, &Message{message: row}); err != nil {
 				return err
 			}
 		}
-		last := p.window.chunk.Last
+		isFinalChunk := p.window.chunk.Last
 		p.window = nil
-		if last {
+		if isFinalChunk {
 			if err := p.deliver(ctx, &Message{message: &format.Snapshot{
 				EventType: format.SnapshotEventTypeEnd, LSN: msg.CommitLSN, ServerTime: msg.CommitTime,
 			}}); err != nil {
@@ -269,12 +290,11 @@ func (p *onlineProcessor) deliver(ctx context.Context, msg *Message) error {
 type onlineWindow struct {
 	chunk *snapshot.OnlineChunk
 	index map[int64]int
-	last  int
 	open  bool
 }
 
 func newOnlineWindow(c *snapshot.OnlineChunk) (*onlineWindow, error) {
-	w := &onlineWindow{chunk: c, index: make(map[int64]int, len(c.Rows)), last: len(c.Rows) - 1}
+	w := &onlineWindow{chunk: c, index: make(map[int64]int, len(c.Rows))}
 	for i, row := range c.Rows {
 		key, err := onlineKey(row.Data[c.Key])
 		if err != nil {
@@ -318,7 +338,6 @@ func (w *onlineWindow) evict(change any) error {
 			if rel.Namespace == schema && rel.Name == table {
 				clear(w.index)
 				clear(w.chunk.Rows)
-				w.last = -1
 				break
 			}
 		}
@@ -334,9 +353,6 @@ func (w *onlineWindow) remove(value any) error {
 	if i, ok := w.index[k]; ok {
 		w.chunk.Rows[i] = nil
 		delete(w.index, k)
-		for w.last >= 0 && w.chunk.Rows[w.last] == nil {
-			w.last--
-		}
 	}
 	return nil
 }

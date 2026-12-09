@@ -40,7 +40,7 @@ func newGatedStream(t *testing.T, cfg config.Config, rows [][]string) *gatedStre
 	guard.cfg = cfg.VisibilityGuard
 	gs.m = m
 	gs.s.metric = m
-	gs.s.transactionGate = &transactionGate{primary: guard, cfg: cfg.VisibilityGuard, metric: m}
+	gs.s.transactionGate = transactionGate{primary: guard, cfg: cfg.VisibilityGuard, metric: m}
 	return gs
 }
 
@@ -133,7 +133,7 @@ func TestGateCancelledMidWaitDropsMessageUndispatched(t *testing.T) {
 	})
 	guard.cfg.Timeout = time.Hour
 	s.metric = m
-	s.transactionGate = &transactionGate{primary: guard, cfg: s.config.VisibilityGuard, metric: m}
+	s.transactionGate = transactionGate{primary: guard, cfg: s.config.VisibilityGuard, metric: m}
 	s.messageCH <- insertMsg(200, 1)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -207,7 +207,7 @@ func TestCloseCancelsBeforeClosingGuardAndAfterProcessExit(t *testing.T) {
 	guard.cfg.Timeout = time.Hour
 	guard.conn = &closeRecorderConn{standbyCaptureConn: guardConn, onClose: func() { record("guard-closed") }}
 	s.metric = m
-	s.transactionGate = &transactionGate{primary: guard, cfg: s.config.VisibilityGuard, metric: m}
+	s.transactionGate = transactionGate{primary: guard, cfg: s.config.VisibilityGuard, metric: m}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel

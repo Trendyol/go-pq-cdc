@@ -18,7 +18,6 @@ type Connection interface {
 	ReceiveMessage(ctx context.Context) (pgproto3.BackendMessage, error)
 	Frontend() *pgproto3.Frontend
 	Exec(ctx context.Context, sql string) *pgconn.MultiResultReader
-	SetWriteDeadline(time.Time) error
 }
 
 type connection struct {

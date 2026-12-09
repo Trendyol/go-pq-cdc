@@ -229,7 +229,7 @@ func TestGateDiscoveryRefreshFailureFollowsFailMode(t *testing.T) {
 			g, _, err := testDiscoveryGuard(t, src, map[string]*dialer{"a:5432": healthy(standby("0/30"))})
 			require.NoError(t, err)
 			g.metric, g.cfg.Timeout, g.cfg.FailMode = gs.m, gs.s.config.VisibilityGuard.Timeout, mode
-			gs.s.replicas = g
+			gs.s.transactionGate.replicas = g
 			due(g)
 
 			err = gs.run(txMsg(200, 2, 2))
@@ -591,7 +591,7 @@ func TestGateDiscoveryInvalidReResolveAfterConnErrorIsNotAFailOpenPass(t *testin
 			g, _, err := testDiscoveryGuard(t, src, map[string]*dialer{"a:5432": broken})
 			require.NoError(t, err)
 			g.metric, g.cfg.Timeout, g.cfg.FailMode = gs.m, gs.s.config.VisibilityGuard.Timeout, mode
-			gs.s.replicas = g
+			gs.s.transactionGate.replicas = g
 
 			// commitLSN 0x20 is past the replay the open poll cached (0x10), so the
 			// wait polls the broken connection instead of certifying from the cache.
@@ -616,7 +616,7 @@ func TestGateDiscoveryInvalidAnswerIsNotAFailOpenPass(t *testing.T) {
 			g, _, err := testDiscoveryGuard(t, src, map[string]*dialer{"a:5432": healthy(standby("0/30"))})
 			require.NoError(t, err)
 			g.metric, g.cfg.Timeout, g.cfg.FailMode = gs.m, gs.s.config.VisibilityGuard.Timeout, mode
-			gs.s.replicas = g
+			gs.s.transactionGate.replicas = g
 			due(g)
 
 			err = gs.run(txMsg(200, 2, 2))

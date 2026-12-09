@@ -1,18 +1,91 @@
 package replication
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
+	"io"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/Trendyol/go-pq-cdc/config"
 	"github.com/Trendyol/go-pq-cdc/internal/metric"
 	"github.com/Trendyol/go-pq-cdc/logger"
 	"github.com/Trendyol/go-pq-cdc/pq"
+	"github.com/Trendyol/go-pq-cdc/pq/message"
 	"github.com/Trendyol/go-pq-cdc/pq/message/format"
 	"github.com/Trendyol/go-pq-cdc/pq/snapshot"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
+
+type blockedOnlineStartup struct {
+	pq.Connection
+	frontend *pgproto3.Frontend
+	reading  chan struct{}
+}
+
+func (c *blockedOnlineStartup) IsClosed() bool               { return false }
+func (c *blockedOnlineStartup) Close(context.Context) error  { return nil }
+func (c *blockedOnlineStartup) Frontend() *pgproto3.Frontend { return c.frontend }
+func (c *blockedOnlineStartup) ReceiveMessage(ctx context.Context) (pgproto3.BackendMessage, error) {
+	close(c.reading)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestOnlineCloseCancelsReplicationStartup(t *testing.T) {
+	logger.InitLogger(logger.NewSlog(slog.LevelError))
+	cfg := config.Config{}
+	cfg.SetDefault()
+	s := NewOnlineStream("", cfg, metric.NewMetric("online_test"), nil).(*streamOnline)
+	conn := &blockedOnlineStartup{
+		frontend: pgproto3.NewFrontend(bytes.NewReader(nil), io.Discard),
+		reading:  make(chan struct{}),
+	}
+	s.conn = conn
+
+	startCtx, cancelStart := context.WithCancel(t.Context())
+	defer cancelStart()
+	started := make(chan error, 1)
+	go func() { started <- s.Open(startCtx) }()
+	select {
+	case <-conn.reading:
+	case <-time.After(2 * time.Second):
+		t.Fatal("online startup never waited for copy both")
+	}
+
+	closeCtx, cancelClose := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancelClose()
+	stopped := make(chan error, 1)
+	go func() { stopped <- s.Close(closeCtx) }()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-closeCtx.Done():
+		t.Fatal("close did not cancel online replication startup")
+	}
+	if err := <-started; !errors.Is(err, context.Canceled) {
+		t.Fatalf("open returned %v, want cancellation", err)
+	}
+}
+
+func TestOnlineHandlePayloadSkipsTypeButNotMalformedWAL(t *testing.T) {
+	p := onlineProcessor{stream: NewStream("", config.Config{}, metric.NewMetric("online_test"), nil).(*stream)}
+	payload := make([]byte, 25)
+	payload[0] = message.XLogDataByteID
+	binary.BigEndian.PutUint64(payload[17:], 1) // Server clock.
+	metadata := append(payload, 'Y', 0, 0, 0, 1, 's', 0, 't', 0)
+	if err := p.handlePayload(t.Context(), metadata); err != nil {
+		t.Fatalf("valid type metadata: %v", err)
+	}
+	if err := p.handlePayload(t.Context(), metadata[:len(metadata)-1]); err == nil {
+		t.Fatal("malformed type metadata was ignored")
+	}
+}
 
 func TestOnlineHighEmitsOnlyUntouchedRowsBeforeNextCDCEvent(t *testing.T) {
 	logger.InitLogger(logger.NewSlog(slog.LevelError))
@@ -54,7 +127,7 @@ func TestOnlineHighEmitsOnlyUntouchedRowsBeforeNextCDCEvent(t *testing.T) {
 		&format.Delete{TableNamespace: "public", TableName: "items", OldDecoded: map[string]any{"id": int64(3)}},
 		&format.Commit{CommitLSN: 10, TransactionEndLSN: 12},
 	} {
-		if err := p.process(ctx, &Message{message: m}); err != nil {
+		if err := p.processMessage(ctx, &Message{message: m}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,7 +135,7 @@ func TestOnlineHighEmitsOnlyUntouchedRowsBeforeNextCDCEvent(t *testing.T) {
 	if err := p.commit(ctx, &format.Commit{CommitLSN: 20, TransactionEndLSN: 22}); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.process(ctx, &Message{message: &format.Insert{}}); err != nil {
+	if err := p.processMessage(ctx, &Message{message: &format.Insert{}}); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"update", "delete", "snapshot", "insert"}
@@ -93,7 +166,7 @@ func TestOnlineConfirmsOnlyAtCommitBoundary(t *testing.T) {
 		{message: &format.Update{}, walStart: 20, xid: 5, commitLSN: 30},
 		{message: &format.Commit{CommitLSN: 30, TransactionEndLSN: 35}},
 	} {
-		if err := p.process(ctx, event); err != nil {
+		if err := p.processMessage(ctx, event); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -113,7 +186,7 @@ func TestOnlineCancellationDoesNotAcknowledgeUndeliveredEvent(t *testing.T) {
 	}).(*stream)
 	s.UpdateConfirmedXLogPos(7)
 	p := onlineProcessor{stream: s}
-	err := p.process(ctx, &Message{message: &format.Insert{}, walStart: 10, xid: 5, commitLSN: 30})
+	err := p.processMessage(ctx, &Message{message: &format.Insert{}, xid: 5, commitLSN: 30})
 	if !errors.Is(err, context.Canceled) || s.LoadConfirmedXLogPos() != 7 {
 		t.Fatalf("error = %v, confirmed = %v; want canceled with prior feedback", err, s.LoadConfirmedXLogPos())
 	}

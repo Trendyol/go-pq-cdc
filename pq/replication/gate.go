@@ -12,10 +12,8 @@ import (
 	"github.com/Trendyol/go-pq-cdc/pq"
 )
 
-// transactionGate owns primary visibility and replica replay checks for one
-// replication session. Wait must be called sequentially. Create a fresh gate
-// for each session so accepted transaction state cannot survive a restart.
-// The caller must stop in-flight waits before calling Close.
+// transactionGate owns the visibility guards and caches the last accepted
+// transaction. Wait is called only by the ordered stream processor.
 type transactionGate struct {
 	primary  *visibilityGuard
 	replicas *replicaGuard
@@ -27,55 +25,60 @@ type transactionGate struct {
 	accepted      bool
 }
 
-// openTransactionGate must be called after replication setup identifies the
-// source. A disabled gate is a no-op and does not open any connections.
-func openTransactionGate(ctx context.Context, cfg config.Config, system *pq.IdentifySystemResult, m metric.Metric) (*transactionGate, error) {
-	g := &transactionGate{cfg: cfg.VisibilityGuard, metric: m}
-	if !g.cfg.Enabled {
-		return g, nil
+func openTransactionGate(
+	ctx context.Context,
+	cfg config.Config,
+	system *pq.IdentifySystemResult,
+	m metric.Metric,
+) (transactionGate, error) {
+	gate := transactionGate{cfg: cfg.VisibilityGuard, metric: m}
+	if !cfg.VisibilityGuard.Enabled {
+		return gate, nil
 	}
 	if system == nil {
-		return nil, fmt.Errorf("%w: transaction gate requires source identification", ErrVisibilityGuard)
+		return gate, fmt.Errorf("%w: transaction gate requires source identification", ErrVisibilityGuard)
 	}
 
-	primary, err := openVisibilityGuard(ctx, cfg.DSN(), g.cfg, system.Timeline, m)
+	primary, err := openVisibilityGuard(ctx, cfg.DSN(), cfg.VisibilityGuard, system.Timeline, m)
 	if err != nil {
-		return nil, fmt.Errorf("visibility guard: %w", err)
+		return gate, fmt.Errorf("visibility guard: %w", err)
 	}
-	g.primary = primary
+	gate.primary = primary
+	logger.Info("visibility guard enabled",
+		"failMode", gate.cfg.FailMode,
+		"timeout", gate.cfg.Timeout,
+		"pollInterval", gate.cfg.PollInterval,
+	)
 
-	// Replica replay checks depend on the primary guard's source validation
-	// and share its timeout budget and fail-open/fail-closed policy.
-	if len(g.cfg.Replicas) > 0 {
-		replicas, err := openReplicaGuard(ctx, cfg, system, m)
-		if err != nil {
-			return nil, errors.Join(fmt.Errorf("replica guard: %w", err), g.Close(ctx))
-		}
-		g.replicas = replicas
+	if len(cfg.VisibilityGuard.Replicas) == 0 && cfg.VisibilityGuard.ResolveReplicas == nil {
+		return gate, nil
 	}
-	return g, nil
+	replicas, err := openReplicaGuard(ctx, cfg, system, m)
+	if err != nil {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), streamShutdownTimeout)
+		defer cancel()
+		return transactionGate{}, errors.Join(fmt.Errorf("replica guard: %w", err), gate.close(closeCtx))
+	}
+	gate.replicas = replicas
+	if gate.cfg.ResolveReplicas != nil {
+		logger.Info("replica guard enabled", "discovery", true, "refreshInterval", replicas.refreshInterval())
+	} else {
+		logger.Info("replica guard enabled", "replicas", gate.cfg.Replicas)
+	}
+	return gate, nil
 }
 
-// Wait permits dispatch once per consecutive (xid, commitLSN) pair. It caches
-// only the last accepted transaction, not all previously seen transactions.
+// Wait checks each transaction once. XIDs wrap, so the commit LSN is part of
+// the cache key. Fail-open timeouts count as accepted; other errors do not.
 func (g *transactionGate) Wait(ctx context.Context, xid uint32, commitLSN pq.LSN) error {
-	if g.primary == nil {
-		return nil
-	}
-	if g.accepted && g.lastXID == xid && g.lastCommitLSN == commitLSN {
+	alreadyAccepted := g.accepted && g.lastXID == xid && g.lastCommitLSN == commitLSN
+	if g.primary == nil || alreadyAccepted {
 		return nil
 	}
 	if err := g.wait(ctx, xid, commitLSN); err != nil {
 		return err
 	}
-
-	// Cache policy acceptance, not just proven visibility. A fail-open timeout
-	// also permits dispatch and must be cached; otherwise every remaining
-	// message in this transaction repeats the timeout, logs, and metrics.
-	// Errors (including cancellation) never update the accepted transaction.
-	g.lastXID = xid
-	g.lastCommitLSN = commitLSN
-	g.accepted = true
+	g.lastXID, g.lastCommitLSN, g.accepted = xid, commitLSN, true
 	return nil
 }
 
@@ -83,38 +86,36 @@ func (g *transactionGate) wait(ctx context.Context, xid uint32, commitLSN pq.LSN
 	if xid == 0 || commitLSN == 0 {
 		return fmt.Errorf("%w: message without a decoded BEGIN (xid %d, commitLSN %s)", ErrVisibilityGuard, xid, commitLSN)
 	}
-
 	start := time.Now()
 	err := g.primary.wait(ctx, xid)
 	if err == nil && g.replicas != nil {
 		err = g.replicas.wait(ctx, xid, commitLSN, start.Add(g.cfg.Timeout))
 	}
 	g.metric.ObserveVisibilityWait(time.Since(start))
-	switch {
-	case err == nil:
-		return nil
-	case errors.Is(err, ErrVisibilityTimeout) && g.cfg.FailMode == config.VisibilityFailOpen:
+	if err != nil {
+		if !errors.Is(err, ErrVisibilityTimeout) || g.cfg.FailMode != config.VisibilityFailOpen {
+			return fmt.Errorf("%w: %w", ErrVisibilityGuard, err)
+		}
 		logger.Warn("visibility guard timeout, dispatching anyway (failMode: open)", "xid", xid, "error", err)
 		g.metric.VisibilityFailOpenIncrement()
-		return nil
-	default:
-		return fmt.Errorf("%w: %w", ErrVisibilityGuard, err)
 	}
+
+	return nil
 }
 
-// Close releases both guards, attempting both even when one close fails.
-// Cancellation and processing-goroutine shutdown remain the caller's job.
-func (g *transactionGate) Close(ctx context.Context) error {
-	var errs []error
+func (g *transactionGate) close(ctx context.Context) error {
+	var primaryErr, replicaErr error
 	if g.primary != nil {
 		if err := g.primary.close(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("close visibility guard: %w", err))
+			primaryErr = fmt.Errorf("close visibility guard: %w", err)
 		}
+		logger.Info("visibility guard connection closed")
 	}
 	if g.replicas != nil {
 		if err := g.replicas.close(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("close replica guard: %w", err))
+			replicaErr = fmt.Errorf("close replica guard: %w", err)
 		}
+		logger.Info("replica guard connections closed")
 	}
-	return errors.Join(errs...)
+	return errors.Join(primaryErr, replicaErr)
 }

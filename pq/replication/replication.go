@@ -48,10 +48,6 @@ func (r *Replication) StartWithOptions(publicationName, slotName string, startLS
 	return r.startWithOptions(publicationName, slotName, startLSN, opts, false)
 }
 
-func (r *Replication) start(publicationName, slotName string, startLSN pq.LSN, protoVersion int, online bool) error {
-	return r.startWithOptions(publicationName, slotName, startLSN, StartOptions{ProtoVersion: protoVersion}, online)
-}
-
 func (r *Replication) startWithOptions(publicationName, slotName string, startLSN pq.LSN, opts StartOptions, online bool) error {
 	var pluginArguments []string
 	if online {

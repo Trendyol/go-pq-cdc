@@ -6,79 +6,97 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/Trendyol/go-pq-cdc/config"
+	"github.com/Trendyol/go-pq-cdc/pq/message/format"
 )
 
-// Config describes steps in a config file instead of code. Steps builds them in a fixed order:
-// operations, include, exclude, mask, rename, insertFields. Empty fields add no step.
+// FromConfig builds one step from the changes section of the connector config:
+// per table, its steps by name in the order written. Changes on tables without
+// rules pass through. It reports every problem at once and returns a nil step
+// when there are no rules.
 //
-//	operations: [INSERT, UPDATE, DELETE]
-//	exclude: [password]
-//	mask: [email]
-//	rename: {id: user_id}
-//	insertFields: {source_db: users-db}
-type Config struct {
-	Rename       map[string]string `json:"rename" yaml:"rename"`
-	InsertFields map[string]any    `json:"insertFields" yaml:"insertFields"`
-	Operations   []Op              `json:"operations" yaml:"operations"`
-	Include      []string          `json:"include" yaml:"include"`
-	Exclude      []string          `json:"exclude" yaml:"exclude"`
-	Mask         []string          `json:"mask" yaml:"mask"`
-}
+//	changes:
+//	  public.users:
+//	    - operations: [INSERT, UPDATE]
+//	    - exclude: [password]
+//	    - mask: [email]
+//	    - rename: {id: user_id}
+func FromConfig(changes map[string][]config.ChangeStep) (Step, error) {
+	if len(changes) == 0 {
+		return nil, nil
+	}
 
-var knownOps = map[Op]struct{}{Insert: {}, Update: {}, Delete: {}, Snapshot: {}}
-
-// Validate reports every problem in the config at once.
-func (c Config) Validate() error {
 	var errs []error
-	for _, op := range c.Operations {
-		if _, ok := knownOps[normalizeOp(op)]; !ok {
-			errs = append(errs, fmt.Errorf("operations: unknown operation %q", op))
+	tables := make(map[string][]Step, len(changes))
+	for _, name := range slices.Sorted(maps.Keys(changes)) {
+		table := QualifiedName(name)
+		if _, ok := tables[table]; ok {
+			errs = append(errs, fmt.Errorf("changes: table %s is listed twice", table))
+			continue
 		}
-	}
-	excluded := toSet(c.Exclude)
-	for _, col := range c.Include {
-		if _, ok := excluded[col]; ok {
-			errs = append(errs, fmt.Errorf("column %q is both included and excluded", col))
+		steps, stepErrs := buildSteps(changes[name])
+		for _, err := range stepErrs {
+			errs = append(errs, fmt.Errorf("changes: %s: %w", table, err))
 		}
+		tables[table] = steps
 	}
-	for from, to := range c.Rename {
-		if to == "" {
-			errs = append(errs, fmt.Errorf("rename: column %q has an empty new name", from))
-		}
-	}
-	return errors.Join(errs...)
-}
-
-// Steps validates the config and returns its steps.
-func (c Config) Steps() ([]Step, error) {
-	if err := c.Validate(); err != nil {
+	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
 
-	var steps []Step
-	if len(c.Operations) > 0 {
-		ops := make([]Op, len(c.Operations))
-		for i, op := range c.Operations {
-			ops[i] = normalizeOp(op)
+	return func(c *Change) bool {
+		steps, ok := tables[c.FullName()]
+		if !ok {
+			return true
 		}
-		steps = append(steps, OnlyOps(ops...))
+		return Run(c, steps...)
+	}, nil
+}
+
+func buildSteps(entries []config.ChangeStep) ([]Step, []error) {
+	var errs []error
+	steps := make([]Step, 0, len(entries))
+	for i, entry := range entries {
+		if len(entry) != 1 {
+			errs = append(errs, fmt.Errorf("step %d must have exactly one name, got %d", i+1, len(entry)))
+			continue
+		}
+		for name, args := range entry {
+			step, err := Build(name, args)
+			if err != nil {
+				errs = append(errs, fmt.Errorf("step %d: %w", i+1, err))
+				continue
+			}
+			steps = append(steps, step)
+		}
 	}
-	if len(c.Include) > 0 {
-		steps = append(steps, Include(c.Include...))
+	return steps, errs
+}
+
+// ApplyTo runs step on a decoded message and writes the result back into it,
+// so whoever receives the message sees the changed rows. It returns false when
+// step drops the change. Messages that carry no row (relations, truncates,
+// logical messages, snapshot begin and end events) are left alone and kept.
+func ApplyTo(msg any, step Step) bool {
+	c, ok := FromMessage(msg)
+	if !ok {
+		return true
 	}
-	if len(c.Exclude) > 0 {
-		steps = append(steps, Exclude(c.Exclude...))
+	if !step(c) {
+		return false
 	}
-	if len(c.Mask) > 0 {
-		steps = append(steps, Mask(c.Mask...))
+	switch m := msg.(type) {
+	case *format.Insert:
+		m.Decoded = c.New
+	case *format.Update:
+		m.OldDecoded, m.NewDecoded = c.Old, c.New
+	case *format.Delete:
+		m.OldDecoded = c.Old
+	case *format.Snapshot:
+		m.Data = c.New
 	}
-	if len(c.Rename) > 0 {
-		steps = append(steps, Rename(c.Rename))
-	}
-	for _, col := range slices.Sorted(maps.Keys(c.InsertFields)) {
-		steps = append(steps, InsertField(col, c.InsertFields[col]))
-	}
-	return steps, nil
+	return true
 }
 
 // QualifiedName returns a table name as schema.table, reading a name without a schema as public.table.
@@ -87,8 +105,4 @@ func QualifiedName(name string) string {
 		return name
 	}
 	return defaultSchema + "." + name
-}
-
-func normalizeOp(op Op) Op {
-	return Op(strings.ToUpper(string(op)))
 }

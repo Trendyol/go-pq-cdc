@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Trendyol/go-pq-cdc/change"
 	"github.com/Trendyol/go-pq-cdc/pq/heartbeat"
 	"github.com/Trendyol/go-pq-cdc/pq/message/format"
 	"github.com/Trendyol/go-pq-cdc/pq/snapshot"
@@ -50,6 +51,7 @@ type connector struct {
 	cfg                *config.Config
 	snapshotter        *snapshot.Snapshotter
 	listenerFunc       replication.ListenerFunc
+	changes            change.Step // the changes section of the config; nil when empty
 	once               sync.Once
 	closeOnce          sync.Once
 }
@@ -83,9 +85,14 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 	logger.InitLogger(cfg.Logger.Logger)
 	applyVisibilityDiscovery(&cfg)
 
+	changes, err := change.FromConfig(cfg.Changes)
+	if err != nil {
+		return nil, errors.Wrap(err, "changes config")
+	}
+
 	// Snapshot-only mode: minimal setup without CDC components
 	if cfg.IsSnapshotOnlyMode() {
-		return newSnapshotOnlyConnector(ctx, cfg, listenerFunc)
+		return newSnapshotOnlyConnector(ctx, cfg, listenerFunc, changes)
 	}
 
 	// Normal CDC mode: full setup with publication, slot, stream
@@ -116,7 +123,13 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 		return nil, err
 	}
 
-	stream := replication.NewStream(cfg.ReplicationDSN(), cfg, m, listenerFunc)
+	var streamOpts []replication.StreamOption
+	if changes != nil {
+		streamOpts = append(streamOpts, replication.WithMessageFilter(func(msg any) bool {
+			return change.ApplyTo(msg, changes)
+		}))
+	}
+	stream := replication.NewStream(cfg.ReplicationDSN(), cfg, m, listenerFunc, streamOpts...)
 
 	sl := slot.NewSlot(cfg.ReplicationDSN(), cfg.DSN(), cfg.Slot, m, stream.(slot.XLogUpdater))
 
@@ -137,6 +150,7 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 		timescaleDB:        tdb,
 		snapshotter:        snapshotter,
 		listenerFunc:       listenerFunc,
+		changes:            changes,
 		cancelCh:           make(chan os.Signal, 1),
 		readyCh:            make(chan struct{}, 1),
 	}, nil
@@ -144,7 +158,7 @@ func NewConnector(ctx context.Context, cfg config.Config, listenerFunc replicati
 
 // newSnapshotOnlyConnector creates a minimal connector for snapshot-only mode
 // without CDC components (publication, slot, replication stream)
-func newSnapshotOnlyConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc) (Connector, error) {
+func newSnapshotOnlyConnector(ctx context.Context, cfg config.Config, listenerFunc replication.ListenerFunc, changes change.Step) (Connector, error) {
 	// Use a dummy metric name since we don't have a slot
 	m := metric.NewMetric("snapshot_only")
 
@@ -170,6 +184,7 @@ func newSnapshotOnlyConnector(ctx context.Context, cfg config.Config, listenerFu
 		server:             http.NewServer(cfg, prometheusRegistry, nil),
 		snapshotter:        snapshotter,
 		listenerFunc:       listenerFunc,
+		changes:            changes,
 		cancelCh:           make(chan os.Signal, 1),
 		readyCh:            make(chan struct{}, 1),
 		// CDC components left nil: system, stream, slot
@@ -570,6 +585,10 @@ func (c *connector) retryOperation(operationName string, maxRetries int, operati
 }
 
 func (c *connector) snapshotHandler(event *format.Snapshot) error {
+	// Snapshot rows need no Ack, so a dropped row is simply not delivered.
+	if c.changes != nil && !change.ApplyTo(event, c.changes) {
+		return nil
+	}
 	c.listenerFunc(&replication.ListenerContext{
 		Message: event,
 		Ack: func() error {

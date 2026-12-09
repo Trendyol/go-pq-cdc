@@ -439,6 +439,7 @@ You can run [Replica Identity Nothing](./example/replica-identity-nothing) for a
 | `heartbeat.table.schema`                |  string  |    no    | public  | Schema of the heartbeat table.                                                                          | Defaults to `public` when omitted.                                                                            |
 | `heartbeat.interval`                    | duration |    no    | 100ms   | Interval between heartbeat updates when heartbeat is configured. Must be greater than 0.               | Any valid Go duration string (e.g. `100ms`, `1s`, `5s`, `1m`).                                                |
 | `extensionSupport.enableTimescaleDB`    |   bool   |    no    |  false  | Enable support for TimescaleDB hypertables. Ensures proper handling of compressed chunks during replication. |                                                                                                                                                    |
+| `changes`                               | map      | no       | -       | Steps the connector runs on every row change before the handler, per table, in order                         | See [Steps from config](#steps-from-config).                                                                                                       |
 | `visibilityGuard.enabled`               |   bool   |    no    |  false  | Hold the first event of every transaction until the transaction is visible to new snapshots on the primary (closes the logical-decoding read-after-write window; see [Visibility Guard](#visibility-guard)). | Opens one extra regular connection to the same host as the replication connection. Heartbeat events bypass the gate.                                |
 | `visibilityGuard.failMode`              |  string  |    no    | closed  | What to do when a transaction is not visible within `timeout`                                          | **closed:** restart the stream; the event is redelivered from the confirmed LSN. **open:** log a warning, count it, dispatch anyway. Guard errors (replica, failover, connection loss) restart the stream in both modes. |
 | `visibilityGuard.timeout`               | duration |    no    |  10s    | Maximum time to wait per transaction                                                                   | Must be less than half of the server's `wal_sender_timeout` (checked at startup, skipped when it is `0`). That bound matters when `statusUpdateInterval` is `0`: keepalive replies stop while the gate blocks. |
@@ -532,22 +533,59 @@ change.When(change.IsOp(change.Delete), change.Exclude("email"))
 
 A step is a `func(*change.Change) bool` that edits the change in place and returns `false` to drop it, so any function with that signature can be used as a step. Steps edit the row maps they receive: run them on `Clone()` to keep the original message intact.
 
-Steps can also come from a config file. `change.Config` holds `operations`, `include`, `exclude`, `mask`, `rename` and `insertFields`, and `Steps()` validates it and builds the steps in that order:
+#### Steps from config
+
+The connector can run steps itself. List them per table under `changes`, in the order they should run. The connector applies them to every row change, snapshot rows included, before the handler sees it, and writes the result back into the message, so the handler needs no `change` code at all:
 
 ```yaml
-tables:
-  users:
-    exclude: [password]
-    mask: [email]
-    insertFields: {source_db: users-db}
-  orders:
-    operations: [INSERT, UPDATE]
-    rename: {user_id: customer_id}
+changes:
+  users:                       # a name without a schema means public
+    - exclude: [password]
+    - rename: {id: user_id}
+    - mask: [user_id]          # runs after the rename, so it masks user_id
+    - insertFields: {source_db: users-db}
+  sales.orders:
+    - operations: [INSERT, UPDATE]
 ```
 
+| Step | Arguments |
+| --- | --- |
+| `operations` | Operations to keep: `INSERT`, `UPDATE`, `DELETE`, `SNAPSHOT` (any case) |
+| `include` | Columns to keep |
+| `exclude` | Columns to remove |
+| `mask` | Columns to mask |
+| `rename` | Map of old name to new name |
+| `insertFields` | Map of column to fixed value |
+
+A change a step drops never reaches the handler and needs no `Ack`. The stream settles it the way it settles a heartbeat: it counts as acknowledged, so an idle slot still advances, but its position is confirmed only once everything delivered before it has been acknowledged, so a handler that batches never loses an unflushed row. Dropped changes are counted in `go_pq_cdc_filtered_total`.
+
+An unknown step name, a wrong argument or a table listed twice fails `NewConnector`, with every problem reported at once.
+
+#### Adding a step
+
+Each step lives in its own file and registers itself by name, so a new step is one new file and no change elsewhere. The same works from outside this module:
+
 ```go
-steps, err := tableCfg.Steps() // an unknown operation or a column both included and excluded is an error
+package mysteps
+
+func init() {
+	change.Register("hash", func(args any) (change.Step, error) {
+		cols, err := change.ListArg(args) // [phone] in the config file
+		if err != nil {
+			return nil, err
+		}
+		return Hash(cols...), nil
+	})
+}
 ```
+
+```yaml
+changes:
+  users:
+    - hash: [phone]
+```
+
+`change.ListArg`, `MapArg`, `StringMapArg`, `StringArg` and `BoolArg` read arguments the way YAML and JSON decode them. `change.Names()` lists the registered steps; `change.FromConfig(cfg.Changes)` builds the same single step the connector uses, for sinks that run it themselves.
 
 `change.QualifiedName("users")` returns `public.users`, matching `Change.FullName()`. See the [change steps](./example/change-steps) and [change steps from config](./example/change-steps-config) examples.
 
@@ -809,6 +847,7 @@ the `/metrics` endpoint.
 | go_pq_cdc_delete_total                              | The total number of `DELETE` operations captured on specific tables.                                  | slot_name, host| Counter    |
 | go_pq_cdc_insert_total                              | The total number of `INSERT` operations captured on specific tables.                                  | slot_name, host| Counter    |
 | go_pq_cdc_logical_message_total                     | The total number of logical decoding messages delivered to the handler.                               | slot_name, host| Counter    |
+| go_pq_cdc_filtered_total                            | The total number of row changes dropped by the steps under `changes`.                                 | slot_name, host| Counter    |
 | go_pq_cdc_cdc_latency_current                       | The current latency in capturing data changes from PostgreSQL, in nanoseconds.                       | slot_name, host| Gauge      |
 | go_pq_cdc_cdc_latency_current_milliseconds          | The current latency in capturing data changes from PostgreSQL, in milliseconds.                      | slot_name, host| Gauge      |
 | go_pq_cdc_process_latency_current                   | The current latency in processing the captured data changes, in nanoseconds.                         | slot_name, host| Gauge      |

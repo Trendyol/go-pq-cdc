@@ -111,6 +111,7 @@ type stream struct {
 	relation            map[uint32]*format.Relation
 	messageCH           chan *Message
 	listenerFunc        ListenerFunc
+	filter              MessageFilter
 	sinkEnd             chan struct{}
 	processEnd          chan struct{}
 	statusUpdateEnd     chan struct{}
@@ -130,7 +131,24 @@ type stream struct {
 	openFromSnapshotLSN bool
 }
 
-func NewStream(dsn string, cfg config.Config, m metric.Metric, listenerFunc ListenerFunc) Streamer {
+// MessageFilter sees every decoded message before the listener does and may
+// change it in place. Returning false drops the message: the listener never
+// sees it, and the stream settles its ack as it does for a heartbeat (see
+// ackUndelivered), so the slot still advances and nothing delivered before it
+// is confirmed early.
+type MessageFilter func(msg any) bool
+
+// StreamOption configures a stream.
+type StreamOption func(*stream)
+
+// WithMessageFilter runs filter on every message before the listener.
+func WithMessageFilter(filter MessageFilter) StreamOption {
+	return func(s *stream) {
+		s.filter = filter
+	}
+}
+
+func NewStream(dsn string, cfg config.Config, m metric.Metric, listenerFunc ListenerFunc, opts ...StreamOption) Streamer {
 	s := &stream{
 		conn:         pq.NewConnectionTemplate(dsn),
 		metric:       m,
@@ -152,6 +170,9 @@ func NewStream(dsn string, cfg config.Config, m metric.Metric, listenerFunc List
 	// Some tests build a stream with a nil metric.
 	if m != nil {
 		m.SetMessageBufferSource(func() int { return len(s.messageCH) })
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	return s
 }
@@ -857,7 +878,7 @@ func (s *stream) processLoop(ctx context.Context) error {
 		gated     bool
 	}
 	// delivered numbers the messages handed to the listener, Relations aside;
-	// ackedThrough is the highest of those numbers acked. See ackHeartbeat.
+	// ackedThrough is the highest of those numbers acked. See ackUndelivered.
 	var delivered uint64
 	var ackedThrough atomic.Uint64
 
@@ -876,7 +897,16 @@ func (s *stream) processLoop(ctx context.Context) error {
 			}
 
 			if s.isHeartbeatMessage(msg.message) {
-				s.ackHeartbeat(ctx, msg, ackedThrough.Load() >= delivered)
+				s.ackUndelivered(ctx, msg, ackedThrough.Load() >= delivered)
+				continue
+			}
+
+			// A message the filter drops is settled like a heartbeat: it is
+			// never delivered, so it must neither stall the idle-slot confirm
+			// nor confirm past messages the listener still holds.
+			if s.filter != nil && !s.filter(msg.message) {
+				s.metric.FilteredIncrement(1)
+				s.ackUndelivered(ctx, msg, ackedThrough.Load() >= delivered)
 				continue
 			}
 
@@ -978,10 +1008,10 @@ func (s *stream) gate(ctx context.Context, xid uint32, commitLSN pq.LSN) error {
 	}
 }
 
-// ackHeartbeat stands in for the listener's Ack on a heartbeat message, which
-// is never delivered. It always counts the message as acked, so the keepalive's
-// sent == acked check stays balanced, but it confirms the heartbeat's position
-// only when covered, so that a restart never makes the server skip messages the
+// ackUndelivered stands in for the listener's Ack on a message that is never
+// delivered: a heartbeat, or a row change the message filter dropped. It
+// always counts the message as acked, so the keepalive's sent == acked check
+// stays balanced, but it confirms the message's position only when covered, so that a restart never makes the server skip messages the
 // listener still holds, such as a bulk connector's unflushed batch. Covered
 // means the most recently delivered message, Relations aside, has been acked,
 // directly or through a later Ack, which by contract covers everything
@@ -991,10 +1021,10 @@ func (s *stream) gate(ctx context.Context, xid uint32, commitLSN pq.LSN) error {
 //
 // covered cannot go stale: delivered only changes on this goroutine, which is
 // here, and ackedThrough only grows. A sink send that gives up on a cancelled
-// ctx drops its message without a trace, so a heartbeat taken after the
+// ctx drops its message without a trace, so a message settled after the
 // cancellation does not confirm. If ctx is still live here, everything before
-// the heartbeat was sent before any later cancellation.
-func (s *stream) ackHeartbeat(ctx context.Context, msg *Message, covered bool) {
+// it was sent before any later cancellation.
+func (s *stream) ackUndelivered(ctx context.Context, msg *Message, covered bool) {
 	if covered && ctx.Err() == nil {
 		s.UpdateConfirmedXLogPos(pq.LSN(msg.walStart))
 	}

@@ -35,11 +35,6 @@ func Not(p Predicate) Predicate {
 	}
 }
 
-// OnlyOps keeps changes whose operation is one of ops.
-func OnlyOps(ops ...Op) Step {
-	return Step(IsOp(ops...))
-}
-
 // OnlyTables keeps changes on the given tables. A name without a schema is read as public.table.
 func OnlyTables(names ...string) Step {
 	return Step(IsTable(names...))

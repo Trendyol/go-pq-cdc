@@ -749,3 +749,16 @@ func TestReadConfigYAMLStatusUpdateInterval(t *testing.T) {
 	require.NotNil(t, cfg.StatusUpdateInterval)
 	require.Zero(t, *cfg.StatusUpdateInterval)
 }
+
+func TestValidateChanges(t *testing.T) {
+	require.NoError(t, validateChanges(map[string][]ChangeStep{"users": {{"mask": []any{"email"}}}}))
+
+	err := validateChanges(map[string][]ChangeStep{
+		"":      {{"mask": []any{"email"}}},
+		"users": {{"mask": []any{"a"}, "exclude": []any{"b"}}, {}},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "table name cannot be empty")
+	assert.Contains(t, err.Error(), "users step 1 must have exactly one name, got 2")
+	assert.Contains(t, err.Error(), "users step 2 must have exactly one name, got 0")
+}

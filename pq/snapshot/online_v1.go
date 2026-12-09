@@ -21,8 +21,8 @@ const (
 	onlinePageCap = 4 << 20
 )
 
-// ErrOnlineBusy means a writer holds a conflicting lock; retry without pausing CDC.
-var ErrOnlineBusy = errors.New("online snapshot table is busy")
+// A slot admitted under this scope only confirms transactions after checking visibility.
+const visibleScopePrefix = "visible:"
 
 // OnlineChunk contains the selected rows and the token shared by its LOW/HIGH markers.
 type OnlineChunk struct {
@@ -44,6 +44,7 @@ type Online struct {
 	tables      []onlineTable
 	slot, scope string
 	controlOID  uint32
+	confirmed   pq.LSN
 	chunkSize   int64
 	completed   bool
 }
@@ -108,7 +109,7 @@ func OpenOnline(ctx context.Context, cfg config.Config, source *pq.IdentifySyste
 	for _, t := range o.tables {
 		fmt.Fprintf(scope, "/%q.%q:%d:%q", t.schema, t.name, t.oid, t.key)
 	}
-	o.scope = fmt.Sprintf("%x", scope.Sum(nil))
+	o.scope = visibleScopePrefix + fmt.Sprintf("%x", scope.Sum(nil))
 	if err = o.admit(ctx); err != nil {
 		return nil, err
 	}
@@ -203,95 +204,90 @@ func (o *Online) loadTables(ctx context.Context, cfg config.Config) error {
 }
 
 func (o *Online) admit(ctx context.Context) error {
-	var storedScope string
+	var storedScope, confirmed string
 	var atInitial bool
 	err := o.conn.QueryRow(ctx, `
-		SELECT c.scope, c.completed, c.initial_lsn = s.confirmed_flush_lsn
+		SELECT c.scope, c.completed, c.initial_lsn = s.confirmed_flush_lsn, s.confirmed_flush_lsn::text
 		FROM public.cdc_online_snapshot c
 		JOIN pg_replication_slots s ON s.slot_name = c.slot_name
 		WHERE c.slot_name = $1 AND s.active AND NOT s.temporary
 		  AND s.slot_type = 'logical' AND s.plugin = 'pgoutput' AND s.database = current_database()
 		  AND COALESCE(s.wal_status, '') NOT IN ('', 'lost')
 		  AND COALESCE((to_jsonb(s)->>'failover')::boolean, false) = false`,
-		o.slot).Scan(&storedScope, &o.completed, &atInitial)
+		o.slot).Scan(&storedScope, &o.completed, &atInitial, &confirmed)
 	if err != nil {
 		return fmt.Errorf("validate active online slot and provisioned control row: %w", err)
 	}
-	if storedScope == o.scope {
+	o.confirmed, err = pq.ParseLSN(confirmed)
+	if err != nil {
+		return fmt.Errorf("parse online slot confirmed LSN: %w", err)
+	}
+	isOldScope := visibleScopePrefix+storedScope == o.scope
+	if storedScope == o.scope || (isOldScope && o.completed) {
 		return nil
 	}
-	if storedScope != "" || o.completed || !atInitial {
+	if isOldScope && !atInitial {
+		return errors.New("incomplete online snapshot from before visibility checks requires a fresh bootstrap")
+	}
+	if (storedScope != "" && !isOldScope) || o.completed || !atInitial {
 		return errors.New("online snapshot requires the original scope or a dedicated slot at its unused initial LSN")
 	}
-	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET scope = $1 WHERE slot_name = $2 AND scope = ''`, o.scope, o.slot)
+	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET scope = $1 WHERE slot_name = $2 AND scope = $3`,
+		o.scope, o.slot, storedScope)
 	return onlineUpdated(tag, err)
 }
 
 func (o *Online) Completed() bool                 { return o.completed }
 func (o *Online) ControlOID() uint32              { return o.controlOID }
+func (o *Online) ConfirmedLSN() pq.LSN            { return o.confirmed }
 func (o *Online) Close(ctx context.Context) error { return o.conn.Close(ctx) }
 
-// Next writes LOW under a short writer fence, reads a bounded page after the
-// fence is released, then commits HIGH. Only a successful HIGH advances the cursor.
-func (o *Online) Next(ctx context.Context) (*OnlineChunk, error) {
+// BeginChunk commits LOW without taking a write-blocking lock on the source table.
+func (o *Online) BeginChunk(ctx context.Context) (*OnlineChunk, error) {
 	if len(o.tables) == 0 {
-		return nil, nil
+		return nil, errors.New("online snapshot exhausted without final high")
 	}
+	ctx, cancel := context.WithTimeout(ctx, onlineTimeout)
+	defer cancel()
+	t := o.tables[0]
+	chunk := &OnlineChunk{Schema: t.schema, Table: t.name, Key: t.key, Token: rand.Text()}
+	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET token = $1, phase = 'low'
+		WHERE slot_name = $2 AND scope = $3 AND NOT completed`, chunk.Token, o.slot, o.scope)
+	if err := onlineUpdated(tag, err); err != nil {
+		return nil, fmt.Errorf("write online snapshot low: %w", err)
+	}
+	return chunk, nil
+}
+
+// ReadChunk reads a fresh page after the reader has processed LOW. Only a
+// successful HIGH advances the cursor.
+func (o *Online) ReadChunk(ctx context.Context, chunk *OnlineChunk) error {
 	ctx, cancel := context.WithTimeout(ctx, onlineTimeout)
 	defer cancel()
 	t := &o.tables[0]
 	table := pgx.Identifier{t.schema, t.name}.Sanitize()
 	key := pgx.Identifier{t.key}.Sanitize()
-	chunk := &OnlineChunk{Schema: t.schema, Table: t.name, Key: t.key, Token: rand.Text()}
-	if err := o.low(ctx, table, chunk.Token); err != nil {
-		return nil, err
-	}
 	upper := t.upper
 	if upper == nil {
 		if err := o.conn.QueryRow(ctx, "SELECT max("+key+")::bigint FROM "+table).Scan(&upper); err != nil {
-			return nil, fmt.Errorf("find online snapshot upper key: %w", err)
+			return fmt.Errorf("find online snapshot upper key: %w", err)
 		}
 	}
 	last, done, err := o.readPage(ctx, chunk, table, key, upper, t.cursor)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET phase = 'high'
 		WHERE slot_name = $1 AND scope = $2 AND token = $3 AND phase = 'low' AND NOT completed`, o.slot, o.scope, chunk.Token)
 	if err := onlineUpdated(tag, err); err != nil {
-		return nil, fmt.Errorf("write online snapshot HIGH: %w", err)
+		return fmt.Errorf("write online snapshot high: %w", err)
 	}
 	t.upper, t.cursor = upper, last
 	if done {
 		o.tables = o.tables[1:]
 	}
 	chunk.Last = len(o.tables) == 0
-	return chunk, nil
-}
-
-func (o *Online) low(ctx context.Context, table, token string) error {
-	tx, err := o.conn.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		_ = tx.Rollback(cleanup)
-	}()
-	if _, err := tx.Exec(ctx, "LOCK TABLE ONLY "+table+" IN SHARE MODE NOWAIT"); err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "55P03" {
-			return ErrOnlineBusy
-		}
-		return fmt.Errorf("lock online snapshot table %s: %w", table, err)
-	}
-	tag, err := tx.Exec(ctx, `UPDATE public.cdc_online_snapshot SET token = $1, phase = 'low'
-		WHERE slot_name = $2 AND scope = $3 AND NOT completed`, token, o.slot, o.scope)
-	if err := onlineUpdated(tag, err); err != nil {
-		return fmt.Errorf("write online snapshot LOW: %w", err)
-	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (o *Online) readPage(ctx context.Context, c *OnlineChunk, table, key string, upper, cursor *int64) (*int64, bool, error) {

@@ -17,16 +17,14 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 )
 
-const (
-	onlineAckTimeout = 30 * time.Second
-	onlineLockRetry  = 100 * time.Millisecond
-)
+const onlineAckTimeout = 30 * time.Second
 
 // onlineProcessor reads and delivers one event at a time during bootstrap. It
 // stops after final HIGH's COMMIT, without reading ahead of the normal sink.
 type onlineProcessor struct {
 	stream    *stream
 	snapshot  *snapshot.Online
+	guard     *visibilityGuard
 	window    *onlineWindow
 	marker    string
 	xid       uint32
@@ -35,25 +33,18 @@ type onlineProcessor struct {
 }
 
 func (p *onlineProcessor) sinkLoop(ctx context.Context) error {
-	if p.snapshot.Completed() {
-		return nil
-	}
 	if err := p.deliver(ctx, &Message{message: &format.Snapshot{
 		EventType: format.SnapshotEventTypeBegin, ServerTime: time.Now().UTC(),
 	}}); err != nil {
 		return err
 	}
-	var retryAt time.Time
 	for !p.done && ctx.Err() == nil {
-		canReadChunk := p.window == nil && p.xid == 0
-		if canReadChunk && !time.Now().Before(retryAt) {
-			err := p.readChunk(ctx)
-			if errors.Is(err, snapshot.ErrOnlineBusy) {
-				// Retry between transactions without blocking CDC on the lock.
-				retryAt = time.Now().Add(onlineLockRetry)
-			} else if err != nil {
+		if p.window == nil && p.xid == 0 {
+			chunk, err := p.snapshot.BeginChunk(ctx)
+			if err != nil {
 				return err
 			}
+			p.window = &onlineWindow{chunk: chunk}
 		}
 		raw, err := p.readMessage(ctx)
 		if err != nil {
@@ -94,15 +85,10 @@ func (p *onlineProcessor) readMessage(ctx context.Context) (pgproto3.BackendMess
 }
 
 func (p *onlineProcessor) readChunk(ctx context.Context) error {
-	chunk, err := p.snapshot.Next(ctx)
-	if err != nil {
+	if err := p.snapshot.ReadChunk(ctx, p.window.chunk); err != nil {
 		return err
 	}
-	if chunk == nil {
-		return errors.New("online snapshot exhausted without final HIGH")
-	}
-	p.window, err = newOnlineWindow(chunk)
-	return err
+	return p.window.indexRows()
 }
 
 func (p *onlineProcessor) handlePayload(ctx context.Context, data []byte) error {
@@ -143,7 +129,9 @@ func (p *onlineProcessor) handlePayload(ctx context.Context, data []byte) error 
 		if p.xid == 0 || m.CommitLSN != p.commitLSN || m.TransactionEndLSN <= m.CommitLSN {
 			return errors.New("invalid commit in online snapshot")
 		}
+		err := p.commit(ctx, m)
 		p.xid, p.commitLSN = 0, 0
+		return err
 	case *format.StreamStart, *format.StreamStop, *format.StreamCommit, *format.StreamAbort:
 		return errors.New("unexpected streamed transaction in online snapshot")
 	default:
@@ -212,10 +200,25 @@ func isOnlineControlRow(change any, oid uint32) bool {
 }
 
 func (p *onlineProcessor) commit(ctx context.Context, msg *format.Commit) error {
+	// Listener ACKs precede COMMIT processing. Certify visibility before
+	// confirming the slot, so a restarted scan can trust the skipped prefix.
+	if p.guard != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, p.guard.cfg.Timeout)
+		err := p.guard.wait(waitCtx, p.xid)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("%w: online snapshot transaction %d: %w", ErrVisibilityGuard, p.xid, err)
+		}
+	}
 	switch p.marker {
 	case "low":
 		if p.window.open {
 			return errors.New("duplicate online snapshot LOW")
+		}
+		// The same reader consumes LOW only after checking the WAL prefix.
+		// Later WAL remains on the slot while we read the page and write HIGH.
+		if err := p.readChunk(ctx); err != nil {
+			return err
 		}
 		p.window.open = true
 	case "high":
@@ -255,11 +258,17 @@ func (p *onlineProcessor) commit(ctx context.Context, msg *format.Commit) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	p.stream.UpdateConfirmedXLogPos(msg.TransactionEndLSN)
-	// Report only the safe frontier as received during bootstrap. The server's
-	// advertised WAL tip isn't proof we have read it.
-	p.stream.UpdateXLogPos(msg.TransactionEndLSN)
+	p.stream.updateBootstrapPosition(msg.TransactionEndLSN)
 	return nil
+}
+
+// Report only the safe frontier during bootstrap, even if PostgreSQL has sent
+// a higher WAL tip. The status updater reads both positions together.
+func (s *stream) updateBootstrapPosition(lsn pq.LSN) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.confirmedXLogPos = max(s.confirmedXLogPos, lsn)
+	s.lastXLogPos = s.confirmedXLogPos
 }
 
 // deliver doesn't move any WAL cursor. Wait for one durable event at a time,
@@ -293,16 +302,16 @@ type onlineWindow struct {
 	open  bool
 }
 
-func newOnlineWindow(c *snapshot.OnlineChunk) (*onlineWindow, error) {
-	w := &onlineWindow{chunk: c, index: make(map[int64]int, len(c.Rows))}
-	for i, row := range c.Rows {
-		key, err := onlineKey(row.Data[c.Key])
+func (w *onlineWindow) indexRows() error {
+	w.index = make(map[int64]int, len(w.chunk.Rows))
+	for i, row := range w.chunk.Rows {
+		key, err := onlineKey(row.Data[w.chunk.Key])
 		if err != nil {
-			return nil, err
+			return err
 		}
 		w.index[key] = i
 	}
-	return w, nil
+	return nil
 }
 
 func (w *onlineWindow) evict(change any) error {

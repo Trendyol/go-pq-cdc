@@ -110,6 +110,7 @@ type stream struct {
 	relation            map[uint32]*format.Relation
 	messageCH           chan *Message
 	listenerFunc        ListenerFunc
+	isInternalMessage   func(any) bool
 	sinkEnd             chan struct{}
 	processEnd          chan struct{}
 	statusUpdateEnd     chan struct{}
@@ -208,8 +209,10 @@ func (s *stream) Open(ctx context.Context) error {
 func (s *stream) runDirect(ctx context.Context) {
 	s.sinkStarted.Store(true)
 	s.processStarted.Store(true)
-	runCtx, cancel := context.WithCancel(ctx)
-	s.cancel = cancel
+	runCtx := ctx
+	if s.cancel == nil {
+		runCtx, s.cancel = context.WithCancel(ctx)
+	}
 
 	go s.sink(runCtx)
 	go s.process(runCtx)
@@ -903,7 +906,7 @@ type deliveryProgress struct {
 }
 
 func (s *stream) processMessage(ctx context.Context, msg *Message, progress *deliveryProgress) error {
-	if s.isHeartbeatMessage(msg.message) {
+	if s.isHeartbeatMessage(msg.message) || (s.isInternalMessage != nil && s.isInternalMessage(msg.message)) {
 		s.ackHeartbeat(ctx, msg, progress.ackedThrough.Load() >= progress.delivered)
 		return nil
 	}
@@ -956,7 +959,7 @@ func (s *stream) dispatchToListener(ctx context.Context, msg *Message, ackFunc f
 	s.metric.SetProcessLatency(time.Since(start).Nanoseconds())
 }
 
-// ackHeartbeat stands in for the listener's Ack on a heartbeat message, which
+// ackHeartbeat stands in for the listener's Ack on a heartbeat or control message, which
 // is never delivered. It always counts the message as acked, so the keepalive's
 // sent == acked check stays balanced, but it confirms the heartbeat's position
 // only when covered, so that a restart never makes the server skip messages the
@@ -1285,13 +1288,18 @@ func (s *stream) writeStandbyStatusUpdate(ctx context.Context) error {
 			_ = d.SetWriteDeadline(time.Time{})
 		}()
 	}
-	return SendStandbyStatusUpdate(ctx, s.conn, uint64(s.LoadXLogPos()), uint64(s.LoadConfirmedXLogPos()))
+	s.mu.RLock()
+	received, confirmed := s.lastXLogPos, s.confirmedXLogPos
+	s.mu.RUnlock()
+	return SendStandbyStatusUpdate(ctx, s.conn, uint64(received), uint64(confirmed))
 }
 
 // startStatusUpdateLoop runs the periodic acknowledger and closes
 // statusUpdateEnd when it returns, so Close can join it.
 func (s *stream) startStatusUpdateLoop(ctx context.Context) {
-	s.statusUpdateStarted.Store(true)
+	if !s.statusUpdateStarted.CompareAndSwap(false, true) {
+		return // Online bootstrap already started this session's updater.
+	}
 	go func() {
 		defer close(s.statusUpdateEnd)
 		s.statusUpdateLoop(ctx)

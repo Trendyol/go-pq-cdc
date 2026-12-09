@@ -18,6 +18,7 @@ import (
 	"github.com/Trendyol/go-pq-cdc/pq/message/format"
 	"github.com/Trendyol/go-pq-cdc/pq/publication"
 	"github.com/Trendyol/go-pq-cdc/pq/replication"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
@@ -45,8 +46,23 @@ func TestOnlineSnapshotV1HandoffAndCompletedRestart(t *testing.T) {
 	ctx := context.Background()
 	f := newOnlineV1Fixture(t, ctx, "handoff")
 	f.cfg.VisibilityGuard.Enabled = true
+	f.cfg.VisibilityGuard.Timeout = time.Second
+	f.cfg.StatusUpdateInterval = new(100 * time.Millisecond)
+	roleInDB := pgx.Identifier{f.cfg.Username}.Sanitize() + " IN DATABASE " +
+		pgx.Identifier{f.cfg.Database}.Sanitize()
+	_, err := f.db.Exec(ctx, "ALTER ROLE "+roleInDB+" SET wal_sender_timeout = '3s'")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := f.db.Exec(context.Background(), "ALTER ROLE "+roleInDB+" RESET wal_sender_timeout")
+		require.NoError(t, err)
+	})
 	releaseHigh := holdOnlineV1High(t, ctx, f)
 	defer releaseHigh()
+	writer, err := f.db.Begin(ctx)
+	require.NoError(t, err)
+	defer func() { _ = writer.Rollback(ctx) }()
+	_, err = writer.Exec(ctx, "LOCK TABLE public."+f.int4Table+" IN ROW EXCLUSIVE MODE")
+	require.NoError(t, err)
 
 	events := make(chan onlineV1Event, 64)
 	handlerErr := make(chan error, 8)
@@ -136,8 +152,9 @@ func TestOnlineSnapshotV1HandoffAndCompletedRestart(t *testing.T) {
 		err := f.db.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory'
 			AND classid = 0 AND objid = 970602 AND NOT granted)`).Scan(&pending)
 		return err == nil && pending
-	}, 5*time.Second, 25*time.Millisecond, "HIGH waits only after the chunk SELECT")
-	_, err := f.db.Exec(ctx, fmt.Sprintf("UPDATE public.%s SET payload = 'overlap' WHERE id = 1", f.int4Table))
+	}, 5*time.Second, 25*time.Millisecond, "a writer lock must not prevent the chunk from reaching HIGH")
+	require.NoError(t, writer.Rollback(ctx))
+	_, err = f.db.Exec(ctx, fmt.Sprintf("UPDATE public.%s SET payload = 'overlap' WHERE id = 1", f.int4Table))
 	require.NoError(t, err)
 	releaseHigh()
 
@@ -195,9 +212,12 @@ func TestOnlineSnapshotV1HandoffAndCompletedRestart(t *testing.T) {
 		var err error
 		blockedLSN, err = onlineV1ConfirmedLSN(ctx, f.db, f.slot)
 		return err != nil || blockedLSN >= endLSN
-	}, 1500*time.Millisecond, 100*time.Millisecond,
+	}, 3500*time.Millisecond, 100*time.Millisecond,
 		"actual confirmed_flush_lsn must remain below final HIGH while END is blocked")
 	t.Logf("blocked confirmed_flush_lsn=%s final_high=%s", blockedLSN, endLSN)
+	pid, _, err := onlineV1ReplicationSession(ctx, f.db, f.slot)
+	require.NoError(t, err)
+	require.Equal(t, beginPID, pid, "periodic feedback keeps the reader alive while END awaits its ACK")
 
 	close(releaseEnd)
 	postHigh := nextOnlineV1EventMatching(t, events, handlerErr, 15*time.Second, func(ev onlineV1Event) bool {
@@ -221,6 +241,15 @@ func TestOnlineSnapshotV1HandoffAndCompletedRestart(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("post-HIGH CDC ACK not available")
 	}
+	var idleLSNText string
+	require.NoError(t, f.db.QueryRow(ctx,
+		"SELECT pg_logical_emit_message(false, 'online_test', 'idle feedback')::text").Scan(&idleLSNText))
+	idleLSN, err := pq.ParseLSN(idleLSNText)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		confirmed, err := onlineV1ConfirmedLSN(ctx, f.db, f.slot)
+		return err == nil && confirmed >= idleLSN
+	}, 5*time.Second, 100*time.Millisecond, "hidden control writes must not pin idle feedback after a durable application ACK")
 	select {
 	case err := <-handlerErr:
 		require.NoError(t, err)
@@ -268,6 +297,93 @@ func TestOnlineSnapshotV1HandoffAndCompletedRestart(t *testing.T) {
 		t.Fatal("completed restart did not resume CDC")
 	}
 	stopOnlineV1Connector(t, restarted, restartedDone)
+}
+
+func TestOnlineSnapshotV1WaitsForPreLowCommitVisibility(t *testing.T) {
+	ctx := t.Context()
+	f := newOnlineV1Fixture(t, ctx, "visibility")
+	_, err := f.db.Exec(ctx, "ALTER SYSTEM SET synchronous_standby_names = 'online_test_absent'")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := f.db.Exec(context.Background(), "ALTER SYSTEM RESET synchronous_standby_names")
+		require.NoError(t, err)
+		_, err = f.db.Exec(context.Background(), "SELECT pg_reload_conf()")
+		require.NoError(t, err)
+	})
+	_, err = f.db.Exec(ctx, "SELECT pg_reload_conf()")
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		var names string
+		err := f.db.QueryRow(ctx, "SHOW synchronous_standby_names").Scan(&names)
+		return err == nil && names == "online_test_absent"
+	}, 5*time.Second, 25*time.Millisecond)
+
+	writer, err := f.db.Acquire(ctx)
+	require.NoError(t, err)
+	defer writer.Release()
+	pid := writer.Conn().PgConn().PID()
+	tx, err := writer.Begin(ctx)
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, "SET LOCAL synchronous_commit = on")
+	require.NoError(t, err)
+	_, err = tx.Exec(ctx, "UPDATE public."+f.int4Table+" SET payload = 'visible' WHERE id = 1")
+	require.NoError(t, err)
+	commitDone := make(chan struct{})
+	go func() {
+		defer close(commitDone)
+		_ = tx.Commit(ctx) // The test releases the synchronous wait below.
+	}()
+	defer func() {
+		_, _ = f.db.Exec(context.Background(), "SELECT pg_cancel_backend($1)", pid)
+		<-commitDone
+	}()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := f.db.QueryRow(ctx, "SELECT COALESCE(wait_event = 'SyncRep', false) FROM pg_stat_activity WHERE pid = $1", pid).
+			Scan(&waiting)
+		return err == nil && waiting
+	}, 5*time.Second, 25*time.Millisecond, "writer must flush its commit to WAL before it becomes visible")
+
+	f.cfg.StatusUpdateInterval = new(100 * time.Millisecond)
+	updates := make(chan pq.LSN, 1)
+	snapshotValues := make(chan any, 1)
+	c, stopped := startOnlineV1Connector(t, ctx, f.cfg, func(l *replication.ListenerContext) {
+		if err := l.Ack(); err != nil {
+			return
+		}
+		switch m := l.Message.(type) {
+		case *format.Update:
+			if m.TableName == f.int4Table {
+				updates <- l.CommitLSN
+			}
+		case *format.Snapshot:
+			if m.Table == f.int4Table && m.Data["id"] == int32(1) {
+				snapshotValues <- m.Data["payload"]
+			}
+		}
+	})
+	var commitLSN pq.LSN
+	select {
+	case commitLSN = <-updates:
+	case <-time.After(3 * time.Second):
+		t.Fatal("listener did not receive the pre-LOW WAL update")
+	}
+	require.Never(t, func() bool {
+		var phase string
+		err := f.db.QueryRow(ctx, "SELECT phase FROM public.cdc_online_snapshot WHERE slot_name = $1", f.slot).Scan(&phase)
+		confirmed, flushErr := onlineV1ConfirmedLSN(ctx, f.db, f.slot)
+		return err != nil || flushErr != nil || phase != "low" || confirmed >= commitLSN
+	}, 500*time.Millisecond, 25*time.Millisecond, "neither the chunk nor feedback can pass an invisible transaction")
+	// Cancellation releases SyncRep, but the transaction is already committed.
+	_, err = f.db.Exec(ctx, "SELECT pg_cancel_backend($1)", pid)
+	require.NoError(t, err)
+	select {
+	case value := <-snapshotValues:
+		require.Equal(t, "visible", value)
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot did not resume after the transaction became visible")
+	}
+	stopOnlineV1Connector(t, c, stopped)
 }
 
 // Pause the first HIGH before its commit, after the chunk has already been

@@ -24,6 +24,13 @@ const defaultSchema = "public"
 // wal_sender_timeout (60s by default).
 const DefaultStatusUpdateInterval = 10 * time.Second
 
+const (
+	// DefaultVisibilityTimeout bounds the wait for primary visibility.
+	DefaultVisibilityTimeout = 10 * time.Second
+	// DefaultVisibilityPollInterval sets the initial visibility polling delay.
+	DefaultVisibilityPollInterval = 5 * time.Millisecond
+)
+
 // DefaultReplicaRefreshInterval is how long a ResolveReplicas answer is trusted
 // when VisibilityGuardConfig.RefreshInterval is unset. It is also the default
 // of discovery.dns.refreshInterval. See docs/replica-guard-design.md R16.
@@ -131,10 +138,10 @@ func (v *VisibilityGuardConfig) setDefault(mainPort int) {
 		v.FailMode = VisibilityFailClosed
 	}
 	if v.Timeout == 0 {
-		v.Timeout = 10 * time.Second
+		v.Timeout = DefaultVisibilityTimeout
 	}
 	if v.PollInterval == 0 {
-		v.PollInterval = 5 * time.Millisecond
+		v.PollInterval = DefaultVisibilityPollInterval
 	}
 	if v.ResolveReplicas != nil && v.RefreshInterval == 0 {
 		v.RefreshInterval = DefaultReplicaRefreshInterval

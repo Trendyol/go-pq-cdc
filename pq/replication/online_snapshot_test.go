@@ -111,14 +111,11 @@ func TestOnlineHighEmitsOnlyUntouchedRowsBeforeNextCDCEvent(t *testing.T) {
 	for id := int64(1); id <= 4; id++ {
 		chunk.Rows = append(chunk.Rows, &format.Snapshot{Data: map[string]any{"id": id}})
 	}
-	w, err := newOnlineWindow(chunk)
-	if err != nil {
+	w := &onlineWindow{chunk: chunk, open: true}
+	if err := w.indexRows(); err != nil {
 		t.Fatal(err)
 	}
-	p := onlineProcessor{stream: s, window: w, marker: "low"}
-	if err := p.commit(ctx, &format.Commit{CommitLSN: 5, TransactionEndLSN: 6}); err != nil {
-		t.Fatal(err)
-	}
+	p := onlineProcessor{stream: s, window: w}
 	for _, m := range []any{
 		&format.Update{
 			TableNamespace: "public", TableName: "items", OldTupleType: format.UpdateTupleTypeOld,
@@ -189,5 +186,43 @@ func TestOnlineCancellationDoesNotAcknowledgeUndeliveredEvent(t *testing.T) {
 	err := p.processMessage(ctx, &Message{message: &format.Insert{}, xid: 5, commitLSN: 30})
 	if !errors.Is(err, context.Canceled) || s.LoadConfirmedXLogPos() != 7 {
 		t.Fatalf("error = %v, confirmed = %v; want canceled with prior feedback", err, s.LoadConfirmedXLogPos())
+	}
+}
+
+func TestOnlineCommitDoesNotConfirmInvisibleTransaction(t *testing.T) {
+	logger.InitLogger(logger.NewSlog(slog.LevelError))
+	polled := make(chan struct{})
+	visible := make(chan struct{})
+	guard, m := testGuard(func(ctx context.Context, _ string) ([]string, error) {
+		close(polled)
+		select {
+		case <-visible:
+			return []string{"f", "100:201:"}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+	guard.cfg.Timeout = 2 * time.Second
+	s := NewStream("", config.Config{}, m, nil).(*stream)
+	s.UpdateConfirmedXLogPos(10)
+	p := onlineProcessor{stream: s, guard: guard, xid: 200}
+	result := make(chan error, 1)
+	go func() {
+		result <- p.commit(t.Context(), &format.Commit{CommitLSN: 30, TransactionEndLSN: 35})
+	}()
+	select {
+	case <-polled:
+	case <-time.After(time.Second):
+		t.Fatal("commit did not check visibility")
+	}
+	if got := s.LoadConfirmedXLogPos(); got != 10 {
+		t.Errorf("confirmed invisible transaction: %s", got)
+	}
+	close(visible)
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	if got := s.LoadConfirmedXLogPos(); got != 35 {
+		t.Fatalf("confirmed position = %s, want transaction end %s", got, pq.LSN(35))
 	}
 }

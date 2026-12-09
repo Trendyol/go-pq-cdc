@@ -316,7 +316,7 @@ func TestHeartbeatStopsConfirmingOnceRunContextIsCancelled(t *testing.T) {
 
 	t.Run("counted, not confirmed", func(t *testing.T) {
 		s := NewStream("", heartbeatConfig(), metric.NewMetric("test_slot"), nil).(*stream)
-		s.ackHeartbeat(ctx, heartbeatRow(), true)
+		s.ackUndelivered(ctx, heartbeatRow(), true)
 		assert.Zero(t, s.LoadConfirmedXLogPos())
 		assert.Equal(t, uint64(1), s.acked.Load(), "still counted, so in-flight accounting stays balanced")
 	})

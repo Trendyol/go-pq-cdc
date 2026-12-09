@@ -30,14 +30,19 @@ const DefaultStatusUpdateInterval = 10 * time.Second
 const DefaultReplicaRefreshInterval = 10 * time.Second
 
 type Config struct {
-	Logger      LoggerConfig       `json:"logger" yaml:"logger"`
-	Host        string             `json:"host" yaml:"host"`
-	Username    string             `json:"username" yaml:"username"`
-	Password    string             `json:"password" yaml:"password"`
-	Database    string             `json:"database" yaml:"database"`
-	Publication publication.Config `json:"publication" yaml:"publication"`
-	Heartbeat   HeartbeatConfig    `json:"heartbeat" yaml:"heartbeat"`
-	Slot        slot.Config        `json:"slot" yaml:"slot"`
+	// Changes lists, per table (schema.table, or a bare name for public), the
+	// steps the connector runs on every row change before the listener sees
+	// it, in the order written. A change a step drops never reaches the
+	// listener and needs no Ack. Step names come from the change package.
+	Changes     map[string][]ChangeStep `json:"changes" yaml:"changes"`
+	Logger      LoggerConfig            `json:"logger" yaml:"logger"`
+	Host        string                  `json:"host" yaml:"host"`
+	Username    string                  `json:"username" yaml:"username"`
+	Password    string                  `json:"password" yaml:"password"`
+	Database    string                  `json:"database" yaml:"database"`
+	Publication publication.Config      `json:"publication" yaml:"publication"`
+	Heartbeat   HeartbeatConfig         `json:"heartbeat" yaml:"heartbeat"`
+	Slot        slot.Config             `json:"slot" yaml:"slot"`
 	// StatusUpdateInterval is how often the standby acknowledges the primary
 	// while WAL is flowing back-to-back, without waiting for a read. Postgres
 	// requests a reply about every wal_sender_timeout/2, but the request
@@ -496,6 +501,10 @@ func (c *Config) Validate() error {
 
 	if isEmpty(c.Database) {
 		err = errors.Join(err, errors.New("database cannot be empty"))
+	}
+
+	if cErr := validateChanges(c.Changes); cErr != nil {
+		err = errors.Join(err, cErr)
 	}
 
 	if c.StatusUpdateInterval != nil && *c.StatusUpdateInterval < 0 {

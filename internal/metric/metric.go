@@ -24,6 +24,8 @@ type Metric interface {
 	UpdateOpIncrement(count int64)
 	DeleteOpIncrement(count int64)
 	LogicalMessageIncrement(count int64)
+	// FilteredIncrement counts row changes the configured change steps dropped.
+	FilteredIncrement(count int64)
 	SetCDCLatency(latency int64)
 	SetProcessLatency(latency int64)
 	SetSlotActivity(active bool)
@@ -68,6 +70,7 @@ type metric struct {
 	totalDelete prometheus.Counter
 
 	totalLogicalMessage prometheus.Counter
+	totalFiltered       prometheus.Counter
 
 	cdcLatency                 prometheus.Gauge
 	cdcLatencyMilliseconds     prometheus.Gauge
@@ -142,6 +145,16 @@ func NewMetric(slotName string) Metric {
 			Subsystem: "logical_message",
 			Name:      "total",
 			Help:      "total number of logical decoding messages in cdc",
+			ConstLabels: prometheus.Labels{
+				"slot_name": slotName,
+				"host":      hostname,
+			},
+		}),
+		totalFiltered: prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: cdcNamespace,
+			Subsystem: "filtered",
+			Name:      "total",
+			Help:      "total number of row changes dropped by the configured change steps",
 			ConstLabels: prometheus.Labels{
 				"slot_name": slotName,
 				"host":      hostname,
@@ -399,6 +412,7 @@ func (m *metric) PrometheusCollectors() []prometheus.Collector {
 		m.totalUpdate,
 		m.totalDelete,
 		m.totalLogicalMessage,
+		m.totalFiltered,
 		m.cdcLatency,
 		m.cdcLatencyMilliseconds,
 		m.processLatency,
@@ -439,6 +453,10 @@ func (m *metric) DeleteOpIncrement(count int64) {
 
 func (m *metric) LogicalMessageIncrement(count int64) {
 	m.totalLogicalMessage.Add(float64(count))
+}
+
+func (m *metric) FilteredIncrement(count int64) {
+	m.totalFiltered.Add(float64(count))
 }
 
 func (m *metric) SetCDCLatency(latency int64) {

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Go source · Online initial snapshot</title>
+  <link rel="stylesheet" href="styles.css">
+  <style>
+    body {
+      display: grid;
+      grid-template-rows: auto minmax(0, 1fr);
+      height: 100dvh;
+      margin: 0;
+      background: var(--background);
+      color: var(--paper);
+      font: 16px system-ui, sans-serif;
+    }
+    header { padding: .8rem 1rem; border-bottom: 1px solid var(--rule); }
+    h1 { margin: .25rem 0 0; font-size: 1.15rem; overflow-wrap: anywhere; }
+    header p { margin: .2rem 0; color: var(--muted); overflow-wrap: anywhere; }
+    a { color: var(--teal); }
+    pre { margin: 0; padding: 1rem 0; overflow: auto; font: 15px/1.5 var(--mono); tab-size: 4; }
+    .line { display: block; min-width: max-content; }
+    .number { display: inline-block; width: 4ch; padding: 0 1.25ch; color: var(--muted); text-align: right; user-select: none; }
+    .active { background: var(--panel); box-shadow: inset 3px 0 var(--teal); }
+    .active .number { color: var(--teal); font-weight: 700; }
+  </style>
+</head>
+<body>
+  <header>
+    <a href="./#/source-map">Presentation source map</a>
+    <h1 id="file-name">Go source</h1>
+    <p id="status" role="status">Loading source…</p>
+  </header>
+  <pre tabindex="0" aria-label="Go source code"><code id="source"></code></pre>
+  <script>
+    const files = new Set([
+      'connector.go',
+      'config/config.go',
+      'pq/heartbeat/heartbeat.go',
+      'pq/replication/gate.go',
+      'pq/replication/online_snapshot.go',
+      'pq/replication/online_snapshot_test.go',
+      'pq/replication/replication.go',
+      'pq/replication/stream_online.go',
+      'pq/replication/visibility.go',
+      'pq/snapshot/online_v1.go',
+      'integration_test/online_snapshot_v1_test.go',
+    ]);
+
+    const file = new URLSearchParams(location.search).get('file');
+    const status = document.getElementById('status');
+    const source = document.getElementById('source');
+    const declaration = /^func\s+(?:\(\w+\s+\*?(\w+)\)\s+)?(\w+)\(/;
+
+    async function showSource() {
+      if (!files.has(file)) {
+        status.textContent = 'Select a Go reference in the presentation.';
+        return;
+      }
+
+      document.getElementById('file-name').textContent = file;
+      const response = await fetch(`../../${file}`, { cache: 'no-cache' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+
+      const lines = (await response.text()).replace(/\r\n/g, '\n').split('\n');
+      if (lines.at(-1) === '') lines.pop();
+      const fragment = document.createDocumentFragment();
+      const definitions = new Map();
+
+      for (const [i, line] of lines.entries()) {
+        const row = document.createElement('span');
+        row.className = 'line';
+        const number = document.createElement('span');
+        number.className = 'number';
+        number.setAttribute('aria-hidden', 'true');
+        number.textContent = i + 1;
+        const match = line.match(declaration);
+        if (match) {
+          const name = match[1] ? `${match[1]}.${match[2]}` : match[2];
+          definitions.set(name, { row, number: i + 1 });
+        }
+        row.append(number, document.createTextNode(line || ' '));
+        if (i < lines.length - 1) row.append('\n');
+        fragment.append(row);
+      }
+
+      source.replaceChildren(fragment);
+      let selected;
+      function highlightDefinition() {
+        const symbol = location.hash.slice(1);
+        document.title = `${symbol || file} · Online initial snapshot`;
+        selected?.row.classList.remove('active');
+        selected = definitions.get(symbol);
+        if (selected) {
+          selected.row.classList.add('active');
+          status.textContent = `${symbol} · line ${selected.number}`;
+          selected.row.scrollIntoView({ block: 'center', inline: 'start' });
+        } else {
+          status.textContent = symbol ? `Definition not found: ${symbol}. This is the full file.` : 'Full file';
+          source.parentElement.scrollTo(0, 0);
+        }
+      }
+      highlightDefinition();
+      window.addEventListener('hashchange', highlightDefinition);
+    }
+
+    showSource().catch(error => {
+      status.textContent = `Cannot load the source (${error.message}). Open the presentation through npm start.`;
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,752 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Online initial snapshot · go-pq-cdc</title>
+  <link rel="stylesheet" href="node_modules/reveal.js/dist/reveal.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div class="reveal">
+  <div class="slides">
+    <section id="start" class="cover">
+      <p class="eyebrow">DBLog &nbsp; → &nbsp; Go and PostgreSQL &nbsp; → &nbsp; same slot into CDC</p>
+      <h1>Online initial<br>snapshot</h1>
+      <p class="lede">Copy existing rows while you send new changes.</p>
+      <p class="strap"><span>go-pq-cdc</span><span>Engineering walkthrough</span></p>
+      <aside class="notes">
+        <p>Opening question: What happens if a row changes while we copy it? This talk shows how to send the change without sending an older copy after it.</p>
+        <p>Plan: use approximately 10 minutes for the paper and 20 minutes for the Go implementation. Use the reference slides for questions. Press S for the speaker view.</p>
+      </aside>
+    </section>
+
+    <section id="contents">
+      <p class="eyebrow">Talk outline</p>
+      <h2>Contents</h2>
+      <dl class="checks compact">
+        <div><dt>01 / <a href="#/problem">The DBLog algorithm</a></dt><dd>The problem, the LOW and HIGH markers, and a worked example. · ~7 min</dd></div>
+        <div><dt>02 / <a href="#/go-differences">DBLog and our approach</a></dt><dd>Compare the read order. See why Go checks PostgreSQL visibility before it reads the rows. · ~6 min</dd></div>
+        <div><dt>03 / <a href="#/connections">The Go implementation</a></dt><dd>Follow the connections, the control table, the SQL queries, and the methods for one chunk. · ~12 min</dd></div>
+        <div><dt>04 / <a href="#/slot-handoff">CDC handoff, restart, and limits</a></dt><dd>See how the reader keeps the slot, how restart works, what it costs, and what the tests check. · ~5 min</dd></div>
+        <div><dt>05 / <a href="#/benchmark-setup">Benchmark</a></dt><dd>Online and legacy on 100 million rows each: setup, results, and limits of the test. · ~3 min</dd></div>
+        <div><dt>06 / <a href="#/startup-sql">Reference</a></dt><dd>Startup SQL, configuration limits, and the <a href="#/source-map">Go source map</a>. · for questions</dd></div>
+      </dl>
+      <aside class="notes">
+        <p>Start with the problem and the paper's worked example. Then show what Go changes and follow one chunk through the code. Finish with the handoff and restart drawings. Use the reference slides for questions.</p>
+        <p>Press the right arrow to start at the problem, or click a topic to go to that part of the talk.</p>
+      </aside>
+    </section>
+
+    <section id="problem">
+      <p class="eyebrow">01 / The problem</p>
+      <h2>An old copy can overwrite a new value</h2>
+      <div class="flow" aria-label="Incorrect output order: a new change followed by an old snapshot row">
+        <div class="node"><span class="label">SQL reads</span><strong>42 → A</strong></div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="node"><span class="label">CDC sends</span><strong>42 → B</strong></div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="node risk"><span class="label">Late snapshot sends</span><strong>42 → A</strong></div>
+      </div>
+      <p class="takeaway">If the destination applies events in order, the final value is wrong.</p>
+      <aside class="notes">
+        <p>Define change data capture (CDC): it sends committed database changes. A log has a retention limit. It does not contain a current image of every row. For example, it can have no recent event for a row that was last changed a year ago.</p>
+        <p>Use key 42 throughout the talk. The destination expects B but gets A if the old SQL row follows the update. A delete has the same problem: the old copy can insert the deleted row again.</p>
+      </aside>
+    </section>
+
+    <section id="assumptions">
+      <p class="eyebrow">01 / DBLog §3.2–3.3</p>
+      <h2>Put the read between two log markers</h2>
+      <div class="pair">
+        <div class="panel"><h3>Ordered log</h3><p>The database gives changes in transaction commit order. Marker updates are in the same log.</p></div>
+        <div class="panel"><h3>Fresh read</h3><p>The query must see the effects of commits before LOW. It must not depend on a stale read.</p></div>
+      </div>
+      <p class="takeaway">A watermark is a marker in the log. It is not a clock time.</p>
+      <aside class="notes">
+        <p>The paper calls the read requirement “non-stale reads.” A short READ COMMITTED query is the paper's example. A read can also see changes after LOW. This is safe because the log scan removes keys with changes in the window.</p>
+        <p>The paper uses a dedicated watermark table. A write to this table makes a normal log event. Its unique value lets the reader identify the marker without comparing a database timestamp with a local timestamp.</p>
+      </aside>
+    </section>
+
+    <section id="paper-produce">
+      <p class="eyebrow">01 / DBLog Algorithm 1 · steps 1–5</p>
+      <h2>Prepare one chunk</h2>
+      <ol class="steps">
+        <li>Pause log processing. Generate two different marker values.</li>
+        <li>Update the watermark table with LOW.</li>
+        <li>Read the next chunk in primary-key order. Keep the rows in memory.</li>
+        <li>Update the watermark table with HIGH.</li>
+        <li>Resume log processing.</li>
+      </ol>
+      <p class="takeaway">Pause the reader for the query. Application writes can continue.</p>
+      <aside class="notes">
+        <p>Describe the paper's order exactly: it writes LOW and HIGH around the read before it resumes log processing. Algorithm 1 uses two UUIDs in its watermark table. It does not write the selected application rows back into the database.</p>
+        <p>For later chunks, the query selects keys greater than the last key of the previous chunk. The primary-key index lets the query start at the last key. The algorithm repeats for each chunk.</p>
+      </aside>
+    </section>
+
+    <section id="paper-consume">
+      <p class="eyebrow">01 / DBLog Algorithm 1 · steps 6–7</p>
+      <h2>Send changes. Remove matching copies.</h2>
+      <div class="flow stages">
+        <div class="node"><span class="label">Before LOW</span><strong>Send log events.</strong><p>Do not remove rows.</p></div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="node active-node"><span class="label">LOW to HIGH</span><strong>Send log events.</strong><p>Remove each matching key from this chunk.</p></div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="node"><span class="label">At HIGH</span><strong>Send rows that remain.</strong><p>Then continue with the log.</p></div>
+      </div>
+      <p class="takeaway">Do not send LOW or HIGH to the destination.</p>
+      <aside class="notes">
+        <p>Match the table and key. A change to key 42 in a different table cannot remove key 42 from this chunk. If multiple changes affect the same key, send all the log events in order. Only the first matching change needs to remove the SQL row.</p>
+        <p>Ask what must be in memory: only the selected chunk, not all the log events between LOW and HIGH. The reader sends those events one at a time.</p>
+      </aside>
+    </section>
+
+    <section id="example">
+      <p class="eyebrow">01 / Worked example · one chunk from items</p>
+      <h2>Only key 44 stays in the chunk</h2>
+      <div class="example">
+        <div class="stripe"><span class="label">SQL result</span><span><code>42:A</code> <code>43:C</code> <code>44:D</code></span></div>
+        <div class="stripe fragment"><span class="label">Log order</span><span><code>LOW</code> → <code>UPDATE 42:B</code> → <code>DELETE 43</code> → <code>HIGH</code> → <code>UPDATE 44:E</code></span></div>
+        <div class="stripe fragment"><span class="label">At HIGH</span><span><code class="removed">42:A</code> <code class="removed">43:C</code> <code>44:D</code></span></div>
+        <div class="stripe result fragment"><span class="label">Listener order</span><span><code>UPDATE 42:B</code> → <code>DELETE 43</code> → <code>SNAPSHOT 44:D</code> → <code>UPDATE 44:E</code></span></div>
+      </div>
+      <aside class="notes">
+        <p>Advance one step at a time. Show the SQL result first. In this example the update and delete commit after the SELECT takes its view of the table, but before HIGH. Ask which keys are safe to send. Then show the remaining row and the output.</p>
+        <p>Key 44 changes after HIGH. The snapshot value D must come first; the log value E follows. If an in-window change was already visible to the SELECT, still remove the row and send the log event. Do not compare the values.</p>
+      </aside>
+    </section>
+
+    <section id="why-it-works">
+      <p class="eyebrow">01 / Correctness of one window</p>
+      <h2>For each key, check when it changed</h2>
+      <dl class="checks">
+        <div><dt>Before LOW</dt><dd>A fresh SQL read sees the effects of commits before the window.</dd></div>
+        <div><dt>Between LOW and HIGH</dt><dd>Send the changes from the log. Do not send a copy for a key that changed.</dd></div>
+        <div><dt>After HIGH</dt><dd>Send the safe copies first. Then send later changes.</dd></div>
+      </dl>
+      <p class="takeaway">This is an ordered merge. It is not a database image at one time.</p>
+      <aside class="notes">
+        <p>For an untouched key, the row did not change from LOW to HIGH. The SELECT result therefore agrees with that key's state at HIGH. For a changed key, the log supplies the changes, and we omit the copy.</p>
+        <p>Different chunks use different queries and different visibility snapshots. The listener must apply the events in order. The per-window rule is not an exactly-once guarantee after a restart.</p>
+      </aside>
+    </section>
+
+    <section id="go-differences" class="divider">
+      <p class="eyebrow">02 / go-pq-cdc · online initial snapshot</p>
+      <h2>Same merge rule.<br>Different read order.</h2>
+      <div class="contrast">
+        <div><span class="label">DBLog paper</span><p>Write LOW → Read SQL → Write HIGH → Resume the log reader</p></div>
+        <div><span class="label">Go implementation</span><p>Write LOW → Read WAL through LOW and check visibility → Read SQL → Write HIGH → Continue reading WAL</p></div>
+      </div>
+      <p class="takeaway">Both omit the SQL copy if the log shows a change to that row between LOW and HIGH.</p>
+      <p class="source"><a href="https://arxiv.org/html/2010.12597#algorithm1" target="_blank" rel="noopener">DBLog Algorithm 1</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.commit" target="_blank" rel="noopener">Go: onlineProcessor.commit</a> · <a href="#/wal-sql-code">Walk through the Go code</a></p>
+      <aside class="notes">
+        <p>Define WAL: the PostgreSQL write-ahead log. The paper describes PostgreSQL CDC with wal2json. This library uses pgoutput. Here the reader handles and checks visibility for the prefix through LOW before it issues the table query. It does not hold a source-table lock that blocks application writes.</p>
+        <p>Tell the audience which order changes: the connector's order of reading WAL and running SQL. The database still records LOW, then the changes in the window, then HIGH. Both methods run the table query between the two marker writes.</p>
+        <p>The paper describes snapshot requests at any time and saves chunk progress in ZooKeeper. This implementation is for the initial snapshot only. It saves completion and uses the slot position, but it does not save the key cursor.</p>
+      </aside>
+    </section>
+
+    <section id="read-order-example">
+      <p class="eyebrow">02 / Example · the same log in both methods</p>
+      <h2>Move UPDATE 42 to before LOW</h2>
+      <div class="example">
+        <div class="stripe"><span class="label">Log order</span><span><code>UPDATE 42:B</code> → <code>LOW</code> → <code>DELETE 43</code> → <code>HIGH</code></span></div>
+        <div class="stripe fragment"><span class="label">DBLog</span><span>First <code>SELECT</code> reads <code>42:B</code> and <code>43:C</code>. After it writes HIGH, the reader sends the update and the delete.</span></div>
+        <div class="stripe fragment"><span class="label">Go</span><span>First the reader sends the update and checks commits through LOW. Then <code>SELECT</code> reads <code>42:B</code> and <code>43:C</code>.</span></div>
+        <div class="stripe result fragment"><span class="label">Output in both</span><span><code>UPDATE 42:B</code> → <code>DELETE 43</code> → <code>SNAPSHOT 42:B</code></span></div>
+      </div>
+      <aside class="notes">
+        <p>Use a two-row chunk for this example. At first 42 has A and 43 has C. In both runs, 42 changes to B before LOW, and the delete of 43 occurs after SELECT and before HIGH.</p>
+        <p>In DBLog, the log reader has not handled the update when SELECT runs. The paper requires a read that sees the effects of earlier commits, so the query still returns B. In Go, the reader sends UPDATE 42 and waits for its ACK. At COMMIT it checks that the transaction is visible. It consumes and checks LOW before it starts SELECT. Go writes HIGH and continues reading WAL. Both readers send DELETE 43 and remove 43 from the chunk.</p>
+        <p>Ask why both can send the update and the snapshot for 42. The update is outside the window. It does not remove 42, but the snapshot already contains B. Contrast this with the first worked example: UPDATE 42 was inside the window, so the copy of 42 was removed.</p>
+      </aside>
+    </section>
+
+    <section id="pre-low-gap-example">
+      <p class="eyebrow">02 / Example · a PostgreSQL commit is not yet visible</p>
+      <h2>Why Go waits before it runs SELECT</h2>
+      <p class="lede">WAL shows <code>UPDATE 42:B</code> before LOW. A fresh query can still see <code>42:A</code>.</p>
+      <dl class="checks">
+        <div class="fragment"><dt>Without the check</dt><dd><code>SELECT</code> reads A. No change to 42 occurs inside the window, so HIGH can send <code>42:A</code> after <code>42:B</code>.</dd></div>
+        <div class="fragment"><dt>With the Go check</dt><dd><code>visibilityGuard.wait()</code> waits for the update to become visible. <code>SELECT</code> then reads B. HIGH sends <code>42:B</code>.</dd></div>
+      </dl>
+      <p class="takeaway fragment">The window cannot remove an old copy for a change before LOW.</p>
+      <p class="source"><a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.commit" target="_blank" rel="noopener">onlineProcessor.commit</a> · <a href="source.html?file=integration_test/online_snapshot_v1_test.go#TestOnlineSnapshotV1WaitsForPreLowCommitVisibility" target="_blank" rel="noopener">TestOnlineSnapshotV1WaitsForPreLowCommitVisibility</a></p>
+      <aside class="notes">
+        <p>The first outcome is a hypothetical failure if we remove the visibility check. It is not a result allowed by the paper's fresh-read requirement. PostgreSQL can make the commit record available to a logical reader before a new SQL query can see the row change. Reading through LOW alone does not close that gap.</p>
+        <p>The test forces this gap with synchronous replication. The listener receives the pre-LOW update, but the guard does not let the processor advance the slot position past that commit or start the page query until the update becomes visible. If the check times out, bootstrap stops. It does not run SELECT with that unchecked commit.</p>
+      </aside>
+    </section>
+
+    <section id="wal-sql-code">
+      <p class="eyebrow">02 / Code walkthrough · when the reader stops and starts</p>
+      <h2>One reader. Two parts of WAL.</h2>
+      <dl class="checks">
+        <div><dt>Before SELECT</dt><dd><a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.sinkLoop" target="_blank" rel="noopener"><code>sinkLoop()</code></a> calls <a href="source.html?file=pq/snapshot/online_v1.go#Online.BeginChunk" target="_blank" rel="noopener"><code>BeginChunk()</code></a> to write LOW. It reads WAL through LOW. <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.commit" target="_blank" rel="noopener"><code>commit()</code></a> checks visibility before it starts the SQL read.</dd></div>
+        <div><dt>During SELECT</dt><dd><a href="source.html?file=pq/snapshot/online_v1.go#Online.ReadChunk" target="_blank" rel="noopener"><code>ReadChunk()</code></a> calls <a href="source.html?file=pq/snapshot/online_v1.go#Online.readPage" target="_blank" rel="noopener"><code>readPage()</code></a>, then writes HIGH. The reader does not consume WAL during this call.</dd></div>
+        <div><dt>After SELECT and HIGH write</dt><dd><a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.processMessage" target="_blank" rel="noopener"><code>processMessage()</code></a> calls <a href="source.html?file=pq/replication/online_snapshot.go#onlineWindow.evict" target="_blank" rel="noopener"><code>evict()</code></a> for changes in the open window. At HIGH COMMIT, <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.onHighCommit" target="_blank" rel="noopener"><code>onHighCommit()</code></a> sends the rows that remain.</dd></div>
+      </dl>
+      <p class="takeaway">Go keeps the SQL page in memory. PostgreSQL retains the WAL that the slot still needs.</p>
+      <p class="source"><a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.readMessage" target="_blank" rel="noopener">Read one WAL frame</a> · <a href="source.html?file=pq/replication/visibility.go#visibilityGuard.wait" target="_blank" rel="noopener">Check visibility</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineWindow.indexRows" target="_blank" rel="noopener">Index the SQL rows</a></p>
+      <aside class="notes">
+        <p>Follow the calls: sinkLoop calls handlePayload to decode WAL. handleDecodedMessage validates COMMIT and calls commit. At LOW, onLowCommit reads and indexes the chunk, then opens the window. All these calls run in the same goroutine. Only when control returns to sinkLoop can it read the next WAL frame.</p>
+        <p>PostgreSQL can still write WAL while SELECT runs. The bootstrap process does not keep a queue of all changes in the window. It holds a bounded SQL page, and it handles WAL frames one at a time when the reader runs again.</p>
+      </aside>
+    </section>
+
+    <section id="connections">
+      <p class="eyebrow">03 / Startup and connections</p>
+      <h2>One WAL reader and two SQL connections</h2>
+      <dl class="checks">
+        <div><dt>Replication</dt><dd><code>streamOnline.Open()</code> starts replication and acquires the slot. The same reader owns the connection through final HIGH.</dd></div>
+        <div><dt>Snapshot SQL</dt><dd><code>snapshot.OpenOnline()</code> checks the source, publication, tables, and slot. The connection reads chunks and writes markers.</dd></div>
+        <div><dt>Visibility SQL</dt><dd><code>openBootstrapGuard()</code> opens a separate primary connection to check that commits are visible.</dd></div>
+      </dl>
+      <p class="source"><a href="source.html?file=connector.go#NewConnector" target="_blank" rel="noopener">NewConnector</a> · <a href="source.html?file=pq/replication/stream_online.go#streamOnline.Open" target="_blank" rel="noopener">streamOnline.Open</a> · <a href="source.html?file=pq/snapshot/online_v1.go#OpenOnline" target="_blank" rel="noopener">snapshot.OpenOnline</a> · <a href="source.html?file=pq/replication/stream_online.go#streamOnline.openBootstrapGuard" target="_blank" rel="noopener">openBootstrapGuard</a></p>
+      <aside class="notes">
+        <p>NewConnector selects NewOnlineStream. Start skips the offline snapshot pre-phase. The replication connection sends IDENTIFY_SYSTEM, then setupReplication starts at 0/0 so PostgreSQL uses the slot's confirmed position. OpenOnline runs after the slot is active. The SQL startup check compares timeline and database with the replication session and requires a writable primary.</p>
+        <p>These are the three connections involved in the merge, not all connections that the connector can open. Slot management and optional heartbeat are separate. If the control row is already complete, skip the scan and the bootstrap guard. WaitUntilReady means replication is active; it does not mean the scan is complete.</p>
+      </aside>
+    </section>
+
+    <section id="provision">
+      <p class="eyebrow">03 / Provisioning · database administrator</p>
+      <h2>Create one control table</h2>
+      <div class="pair wide-left">
+        <pre><code>CREATE TABLE public.cdc_online_snapshot (
+  slot_name text PRIMARY KEY,
+  initial_lsn pg_lsn NOT NULL,
+  scope text NOT NULL DEFAULT '',
+  token text NOT NULL DEFAULT '',
+  phase text NOT NULL DEFAULT '',
+  completed boolean NOT NULL DEFAULT false
+);</code></pre>
+        <div class="panel">
+          <h3>One row per slot</h3>
+          <p><code>initial_lsn</code>: original slot position</p>
+          <p><code>scope</code>: accepted source and scan definition</p>
+          <p><code>token</code> + <code>phase</code>: current marker</p>
+          <p><code>completed</code>: durable completion flag</p>
+        </div>
+      </div>
+      <p class="takeaway">The online runner creates no copy tables or chunk-progress tables.</p>
+      <p class="source"><a href="../online-snapshot-v1.md">Online snapshot provisioning</a> · <a href="source.html?file=pq/heartbeat/heartbeat.go#Heartbeat.EnsureTable" target="_blank" rel="noopener">Heartbeat.EnsureTable</a></p>
+      <aside class="notes">
+        <p>The DBA creates this table before the connector starts. The application table public.items already exists. The control table is published so its updates enter WAL, but it is not scanned or exposed to the listener as application data.</p>
+        <p>An optional heartbeat table is separate. setupHeartbeatAndPublication calls Heartbeat.EnsureTable when heartbeat is configured. It can create that configured table if it is missing, then insert id 1 if necessary. Add the heartbeat table to the publication and exclude it from the scan.</p>
+        <p>LSN means log sequence number. It is a position in WAL.</p>
+      </aside>
+    </section>
+
+    <section id="publication">
+      <p class="eyebrow">03 / Provisioning · database administrator</p>
+      <h2>Publish application rows and markers</h2>
+      <pre><code>ALTER TABLE public.items REPLICA IDENTITY FULL;
+
+CREATE PUBLICATION app_cdc
+  FOR TABLE public.items, public.cdc_online_snapshot
+  WITH (publish = 'insert, update, delete, truncate');
+
+SELECT pg_create_logical_replication_slot('app_cdc', 'pgoutput');
+
+INSERT INTO public.cdc_online_snapshot (slot_name, initial_lsn)
+SELECT slot_name, confirmed_flush_lsn
+FROM pg_replication_slots WHERE slot_name = 'app_cdc';</code></pre>
+      <p class="takeaway">Use a fresh, persistent slot. Do not start a second reader on it.</p>
+      <p class="source"><a href="../online-snapshot-v1.md">SQL, configuration, and privileges</a></p>
+      <aside class="notes">
+        <p>Run the setup separately from an application transaction. The slot is not a table. It keeps a position in WAL and retains WAL that the consumer still needs. The publication selects which table changes are sent.</p>
+        <p>Use PostgreSQL 14 or later and whole-table publication entries. A scanned table must be a regular logged table with one integer or bigint primary key and REPLICA IDENTITY FULL. FULL gives the decoder the old row for updates and deletes. No partitioning, inheritance, row-level security, generated columns, publication row filters, or column lists on scanned tables. Keep source and schema definitions fixed during bootstrap.</p>
+        <p>The connector role needs LOGIN, REPLICATION, CONNECT, schema USAGE, SELECT on the scanned tables, and SELECT and UPDATE on the control table. The DBA needs the privileges for provisioning.</p>
+      </aside>
+    </section>
+
+    <section id="admission">
+      <p class="eyebrow">03 / Startup SQL · checks before scanning</p>
+      <h2>Accept only the expected source and slot</h2>
+      <dl class="checks">
+        <div><dt><code>OpenOnline()</code></dt><dd>Check version, recovery state, read-only state, and timeline. Set <code>synchronous_commit = local</code> and <code>READ COMMITTED</code>.</dd></div>
+        <div><dt><code>loadTables()</code></dt><dd>Read publication and table catalogs. Find the control table and validate the scanned tables.</dd></div>
+        <div><dt><code>admit()</code></dt><dd>Join the control row to <code>pg_replication_slots</code>. Check the slot and compare its position and stored scope.</dd></div>
+      </dl>
+      <p class="source"><a href="source.html?file=pq/snapshot/online_v1.go#OpenOnline" target="_blank" rel="noopener">OpenOnline</a> · <a href="source.html?file=pq/snapshot/online_v1.go#Online.scopeFor" target="_blank" rel="noopener">scopeFor</a> · <a href="source.html?file=pq/snapshot/online_v1.go#Online.admit" target="_blank" rel="noopener">admit</a> · <a href="#/startup-sql">Exact startup SQL in the reference slides</a></p>
+      <aside class="notes">
+        <p>OpenOnline builds a scope hash from the replication system ID, timeline, database, publication, control table object ID, and the selected tables' names, object IDs, and keys. The visible: prefix identifies bootstrap progress made with the visibility checks. A blank scope can be claimed only at the unused initial LSN. A different scope is rejected, with a specific compatibility rule for the older table-lock version.</p>
+        <p>The catalog query checks all publication entries for explicit whole-table membership. The extra source-table checks apply to selected tables. If snapshot.tables is empty, the runner scans all application tables in the publication. If it is not empty, the runner scans only the listed tables, but the publication still controls the CDC stream.</p>
+        <p>Local synchronous commit flushes the connector's own marker writes locally without waiting for this same replication reader.</p>
+      </aside>
+    </section>
+
+    <section id="low">
+      <p class="eyebrow">03 / One Go chunk · step 1</p>
+      <h2>Write LOW, then read WAL through LOW</h2>
+      <pre><code>UPDATE public.cdc_online_snapshot
+SET token = $1, phase = 'low'
+WHERE slot_name = $2 AND scope = $3 AND NOT completed;</code></pre>
+      <ul>
+        <li><code>sinkLoop()</code> sends Snapshot BEGIN once and waits for its ACK.</li>
+        <li><code>BeginChunk()</code> sets a new token. The update must affect one row.</li>
+        <li><code>handleControlChange()</code> matches the control table, slot, and token.</li>
+        <li><code>commit()</code> checks visibility before it calls <code>onLowCommit()</code>.</li>
+      </ul>
+      <p class="source"><a href="source.html?file=pq/snapshot/online_v1.go#Online.BeginChunk" target="_blank" rel="noopener">BeginChunk</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.sinkLoop" target="_blank" rel="noopener">sinkLoop</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.handleControlChange" target="_blank" rel="noopener">handleControlChange</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.commit" target="_blank" rel="noopener">commit</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.onLowCommit" target="_blank" rel="noopener">onLowCommit</a></p>
+      <aside class="notes">
+        <p>Snapshot BEGIN and PostgreSQL BEGIN are different. The first is a public lifecycle event. The second is a replication message. handleDecodedMessage uses the PostgreSQL BEGIN to record the transaction ID and commit LSN. It checks the corresponding COMMIT before processing a marker boundary.</p>
+        <p>BeginChunk uses rand.Text. Unlike the two UUIDs in the paper, Go uses one token for both markers and uses phase to tell them apart. The reader can see control rows from earlier attempts; it does not accept a marker with a different token.</p>
+      </aside>
+    </section>
+
+    <section id="visibility">
+      <p class="eyebrow">03 / PostgreSQL visibility · the critical difference</p>
+      <h2>WAL can show a commit before SQL can see it</h2>
+      <div class="flow stages">
+        <div class="node"><span class="label">1</span><strong>Flush COMMIT to WAL</strong></div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="node risk"><span class="label">2</span><strong>Logical reader can receive it</strong></div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="node active-node"><span class="label">3</span><strong>A fresh SQL read can see it</strong></div>
+      </div>
+      <pre><code>SELECT pg_is_in_recovery(), pg_current_snapshot()::text;</code></pre>
+      <p class="takeaway">Check every bootstrap COMMIT before you advance slot feedback.</p>
+      <p class="source"><a href="source.html?file=pq/replication/visibility.go#visibilityGuard.wait" target="_blank" rel="noopener">visibilityGuard.wait</a> · <a href="source.html?file=pq/replication/visibility.go#visibilityGuard.poll" target="_blank" rel="noopener">poll</a> · <a href="source.html?file=pq/replication/visibility.go#pgSnapshot.visible" target="_blank" rel="noopener">pgSnapshot.visible</a></p>
+      <aside class="notes">
+        <p>PostgreSQL can flush the commit record before it removes the transaction from its list of in-progress transactions. A logical reader can get the record during this gap. If a change before LOW is not visible to SELECT, it cannot remove an old SQL row from the LOW–HIGH window. The listener could get an old copy after a new change.</p>
+        <p>The guard parses xmin:xmax:xip. An xid must precede xmax and must not be in the list of in-progress xids, xip. The code uses a wrap-aware 32-bit comparison. A cached xmin lets older transactions pass without another query. This check is for transactions known to have a COMMIT from WAL.</p>
+        <p>Bootstrap delivers and waits for per-event ACKs before this visibility check at COMMIT. It does not promise that a listener can read the new row from SQL at the time of the callback. Its check protects the chunk query and safe feedback. The optional CDC guard after handoff can check before delivery.</p>
+        <p>Bootstrap always checks the primary. It does not use Enabled, FailMode, or replica settings to bypass the check. The default timeout is 10 seconds, and the initial poll interval is 5 milliseconds. Do not require this connector as a synchronous standby for application commits.</p>
+      </aside>
+    </section>
+
+    <section id="select">
+      <p class="eyebrow">03 / One Go chunk · step 2</p>
+      <h2>Read a limited page of rows</h2>
+      <pre><code>-- First page of each table: get the upper key.
+SELECT max("id")::bigint FROM "public"."items";
+
+-- Later pages: $1 = upper key, $2 = row limit, $3 = last key.
+SELECT * FROM ONLY "public"."items"
+WHERE "id" &lt;= $1 AND "id" &gt; $3
+ORDER BY "id" LIMIT $2;</code></pre>
+      <ul>
+        <li>For the first page, omit <code>AND "id" &gt; $3</code>.</li>
+        <li>Keep the upper key for this table. WAL supplies later inserts above it.</li>
+        <li>Use the last SQL row in the page as the next cursor.</li>
+      </ul>
+      <p class="source"><a href="source.html?file=pq/snapshot/online_v1.go#Online.upperKey" target="_blank" rel="noopener">upperKey</a> · <a href="source.html?file=pq/snapshot/online_v1.go#Online.readPage" target="_blank" rel="noopener">readPage</a> · <a href="source.html?file=pq/snapshot/online_v1.go#collectOnlinePage" target="_blank" rel="noopener">collectOnlinePage</a> · <a href="source.html?file=pq/snapshot/online_v1.go#decodeOnlineRow" target="_blank" rel="noopener">decodeOnlineRow</a></p>
+      <aside class="notes">
+        <p>The MAX and page reads are separate statements. The page sees a new READ COMMITTED view. The runner quotes the table and key identifiers and binds the values. ONLY limits the SELECT to the named table. It does not use OFFSET or a long snapshot transaction.</p>
+        <p>readPage runs the SELECT. collectOnlinePage applies the byte limits. decodeOnlineRow uses the PostgreSQL type ID to decode each text field. collectOnlinePage converts int32 and int64 keys to int64 for the cursor. It keeps the original row order. A NULL maximum means there are no rows. If the byte limit cuts the page short, the scan continues. Otherwise, the table is complete if the page has fewer rows than the row limit or the last key is the upper key.</p>
+        <p>One row must fit in 1 MiB of raw field data. A page can retain up to 4 MiB of raw field data, not counting Go object overhead. If the next row would exceed the page limit, the cursor stays at the last retained row. Eviction from the window does not change this cursor.</p>
+      </aside>
+    </section>
+
+    <section id="high">
+      <p class="eyebrow">03 / One Go chunk · step 3</p>
+      <h2>Write HIGH for the same token</h2>
+      <pre><code>UPDATE public.cdc_online_snapshot SET phase = 'high'
+WHERE slot_name = $1 AND scope = $2 AND token = $3
+  AND phase = 'low' AND NOT completed;</code></pre>
+      <ol class="steps">
+        <li><code>ReadChunk()</code> advances the in-memory cursor only after the update succeeds.</li>
+        <li><code>indexRows()</code> maps each selected key to a row index.</li>
+        <li><code>onLowCommit()</code> opens the window. Then the reader resumes WAL reads.</li>
+      </ol>
+      <p class="takeaway">Writing HIGH does not close the window. Reading its COMMIT closes it.</p>
+      <p class="source"><a href="source.html?file=pq/snapshot/online_v1.go#Online.ReadChunk" target="_blank" rel="noopener">ReadChunk (SQL)</a> · <a href="source.html?file=pq/snapshot/online_v1.go#Online.writeHigh" target="_blank" rel="noopener">writeHigh</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.readChunk" target="_blank" rel="noopener">readChunk (WAL reader)</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineWindow.indexRows" target="_blank" rel="noopener">indexRows</a></p>
+      <aside class="notes">
+        <p>At the LOW COMMIT, the same goroutine reads SQL, writes HIGH, and indexes the rows. It does not read later WAL during this work. The replication slot retains unread changes. The window is open when the processor starts reading those changes. The next matching HIGH is the boundary, even when it is already in WAL.</p>
+        <p>The cursor belongs to the current process. Moving it after a successful SQL write does not make it durable. If the process fails, a new bootstrap starts with no in-memory cursor.</p>
+      </aside>
+    </section>
+
+    <section id="eviction">
+      <p class="eyebrow">03 / One Go chunk · step 4</p>
+      <h2>Remove the SQL copy when a log event matches</h2>
+      <dl class="checks">
+        <div><dt>INSERT</dt><dd>Remove the new key.</dd></div>
+        <div><dt>UPDATE</dt><dd>Remove the old key and the new key.</dd></div>
+        <div><dt>DELETE</dt><dd>Remove the old key.</dd></div>
+        <div><dt>TRUNCATE</dt><dd>Remove all buffered rows if the event includes this table.</dd></div>
+      </dl>
+      <p class="takeaway">For the example: send UPDATE 42 and DELETE 43. Keep only SQL row 44.</p>
+      <p class="source"><a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.processMessage" target="_blank" rel="noopener">processMessage</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineWindow.evict" target="_blank" rel="noopener">onlineWindow.evict</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineWindow.remove" target="_blank" rel="noopener">remove</a></p>
+      <aside class="notes">
+        <p>Only changes to this chunk's table remove rows. remove sets the selected row to nil and deletes the index entry. At HIGH, the iteration skips nil entries and preserves the query's sort order.</p>
+        <p>If an UPDATE moves key 42 to key 44, either key can have a SQL copy. Remove both. The delta must contain enough information to represent the update because the SQL copy will not follow. evict requires the FULL old tuple and rejects unresolved TOAST columns for updates to this table. TOAST is PostgreSQL's external storage for large values. The test checks that an unchanged large value is available for an overlapping update.</p>
+      </aside>
+    </section>
+
+    <section id="ack">
+      <p class="eyebrow">03 / One Go chunk · step 5</p>
+      <h2>At HIGH, send the rows that remain</h2>
+      <div class="flow stages">
+        <div class="node"><span class="label">Read HIGH COMMIT</span><strong>Check visibility.</strong></div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="node active-node"><span class="label">Send snapshot rows</span><strong>Wait for each ACK.</strong></div>
+        <div class="arrow" aria-hidden="true">→</div>
+        <div class="node"><span class="label">Record safe progress</span><strong>Use the transaction-end LSN.</strong></div>
+      </div>
+      <p class="takeaway">The snapshot row uses HIGH's commit LSN. Slot feedback uses its transaction-end LSN.</p>
+      <p class="source"><a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.commit" target="_blank" rel="noopener">commit</a> · <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.deliver" target="_blank" rel="noopener">deliver</a> · <a href="source.html?file=pq/replication/online_snapshot.go#stream.updateBootstrapPosition" target="_blank" rel="noopener">updateBootstrapPosition</a></p>
+      <aside class="notes">
+        <p>At HIGH, commit sends each surviving Snapshot DATA row. It marks IsLast on the last surviving row of the final chunk, if there is one. An empty or fully evicted final chunk still sends Snapshot END. Use END, not IsLast, to detect completion.</p>
+        <p>deliver waits for one durable ACK at a time with a 30-second context deadline. This also applies to ordinary relation metadata during bootstrap. The ACK does not update the LSN directly. updateBootstrapPosition advances the reported frontier only after the transaction is handled and the guard succeeds. Status updates can repeat this frontier while SQL or an ACK is pending.</p>
+        <p>Final HIGH has one more requirement: END and the completion write must succeed before the frontier advances for that COMMIT.</p>
+      </aside>
+    </section>
+
+    <section id="slot-handoff">
+      <p class="eyebrow">04 / Handoff · one replication session</p>
+      <h2>Change the reader. Keep the slot.</h2>
+      <svg class="slot-diagram" viewBox="0 0 1200 325" role="img" aria-labelledby="slot-handoff-title slot-handoff-desc">
+        <title id="slot-handoff-title">One slot and one connection across the handoff</title>
+        <desc id="slot-handoff-desc">The bootstrap reader stops at final HIGH COMMIT. It waits for the Snapshot END acknowledgment and records completion. The regular CDC reader takes the next WAL frame. The slot and the connection do not change.</desc>
+        <defs>
+          <marker id="slot-handoff-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M0 0 L10 5 L0 10 Z" class="diagram-arrowhead"/>
+          </marker>
+        </defs>
+        <rect class="diagram-box" x="20" y="12" width="1160" height="48" rx="6"/>
+        <text class="diagram-label" x="600" y="43" text-anchor="middle">PostgreSQL slot: app_cdc</text>
+        <rect class="diagram-box diagram-accent" x="20" y="74" width="1160" height="48" rx="6"/>
+        <text class="diagram-label" x="600" y="105" text-anchor="middle">Same replication connection</text>
+        <rect class="diagram-box" x="20" y="158" width="328" height="91" rx="6"/>
+        <text class="diagram-heading" x="184" y="194" text-anchor="middle">Bootstrap reader</text>
+        <text class="diagram-caption" x="184" y="225" text-anchor="middle">Stops at final HIGH COMMIT</text>
+        <path class="diagram-arrow" d="M358 203 H414" marker-end="url(#slot-handoff-arrow)"/>
+        <rect class="diagram-box" x="424" y="158" width="352" height="91" rx="6"/>
+        <text class="diagram-heading" x="600" y="194" text-anchor="middle">Wait for END ACK</text>
+        <text class="diagram-caption" x="600" y="225" text-anchor="middle">Record completed = true</text>
+        <path class="diagram-arrow" d="M786 203 H842" marker-end="url(#slot-handoff-arrow)"/>
+        <rect class="diagram-box" x="852" y="158" width="328" height="91" rx="6"/>
+        <text class="diagram-heading" x="1016" y="194" text-anchor="middle">Regular CDC reader</text>
+        <text class="diagram-caption" x="1016" y="225" text-anchor="middle">Reads the next WAL frame</text>
+        <path class="diagram-arrow" d="M20 282 H1180" marker-end="url(#slot-handoff-arrow)"/>
+        <text class="diagram-caption" x="20" y="314">Direction of processing</text>
+      </svg>
+      <p class="takeaway">No new slot. No reconnect. No second <code>START_REPLICATION</code>.</p>
+      <p class="source"><a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.commit" target="_blank" rel="noopener">Final HIGH: onlineProcessor.commit</a> · <a href="source.html?file=pq/replication/stream_online.go#streamOnline.handoff" target="_blank" rel="noopener">Same connection: streamOnline.handoff</a></p>
+      <aside class="notes">
+        <p>Point to the two continuous bars. PostgreSQL keeps the slot named app_cdc, and the same replication session remains open. What changes is the Go reader that owns the connection.</p>
+        <p>The bootstrap reader handles final HIGH COMMIT. It sends the remaining snapshot rows and Snapshot END and waits for their acknowledgments. It writes the completion flag before it hands off. It does not read past that COMMIT. The next frame is for regular CDC and can be an internal message. Regular CDC filters the control row changes.</p>
+        <p>Use the integration test to show the same replication backend PID at Snapshot BEGIN and END. Then show that a post-HIGH CDC event reaches the listener only after the END acknowledgment.</p>
+      </aside>
+    </section>
+
+    <section id="handoff">
+      <p class="eyebrow">04 / Completion and handoff</p>
+      <h2>Acknowledge END before the reader changes</h2>
+      <ol class="steps">
+        <li>Send Snapshot END at final HIGH. Wait for a durable ACK.</li>
+        <li><code>Complete()</code> writes the completion flag. Exit at the COMMIT boundary.</li>
+        <li><code>handoff()</code> starts the normal CDC reader on the same connection.</li>
+      </ol>
+      <pre><code>UPDATE public.cdc_online_snapshot
+SET phase = 'complete', completed = true
+WHERE slot_name = $1 AND scope = $2
+  AND NOT completed AND phase = 'high';</code></pre>
+      <p class="source"><a href="source.html?file=pq/replication/stream_online.go#streamOnline.sink" target="_blank" rel="noopener">sink</a> · <a href="source.html?file=pq/replication/stream_online.go#streamOnline.handoff" target="_blank" rel="noopener">handoff</a> · <a href="source.html?file=pq/snapshot/online_v1.go#Online.Complete" target="_blank" rel="noopener">Complete</a></p>
+      <aside class="notes">
+        <p>After the final HIGH COMMIT, the bootstrap reader does not consume any later frame. It closes the bootstrap SQL connections. The normal CDC reader uses the next frame on the same replication connection and filters internal control messages, including the completion update.</p>
+        <p>The optional transactionGate in gate.go applies after handoff. Its Enabled, fail-open behavior, and replica policy are different from bootstrap. The replication settings that were sent at startup still apply to this connection: pgoutput does not stream partial transactions for it.</p>
+        <p>END ACK is the listener's statement that it handled END durably. The database remembers this only after Complete succeeds. A failure between those points can cause a repeat.</p>
+      </aside>
+    </section>
+
+    <section id="restart">
+      <p class="eyebrow">04 / Restart and listener contract</p>
+      <h2>WAL and the SQL scan restart at different positions</h2>
+      <div class="pair">
+        <div class="panel"><h3>Incomplete</h3><p>Read WAL from the slot's confirmed position. Start the table scan again from the first key.</p></div>
+        <div class="panel"><h3>Complete</h3><p>If <code>completed = true</code>, skip the scan. Use the same slot for regular CDC.</p></div>
+      </div>
+      <p class="takeaway">Events can repeat. Do not clear the destination on Snapshot BEGIN.</p>
+      <p class="source"><a href="../online-snapshot-v1.md">Listener contract and recovery</a> · <a href="source.html?file=integration_test/online_snapshot_v1_test.go#TestOnlineSnapshotV1CrashRestartsIncompleteBootstrapAndReplaysWAL" target="_blank" rel="noopener">Incomplete restart and replay test</a></p>
+      <aside class="notes">
+        <p>The database keeps the control row and the slot position. It does not keep each table's upper key or cursor. The paper describes a persistent chunk cursor; this implementation does not have one.</p>
+        <p>Example: the listener writes a change, then the process stops before feedback. The same change can arrive again. A new scan can also repeat snapshot data. Use durable deduplication or version checks if the destination must reject older or repeated values. Do not promise exactly-once delivery.</p>
+        <p>If the slot loses required WAL, provision a new bootstrap explicitly. Do not jump the slot to a later LSN. An incomplete scope from the older table-lock version can be upgraded only if the slot has not advanced from its initial LSN. Completed old scopes can still skip the scan.</p>
+      </aside>
+    </section>
+
+    <section id="slot-restart">
+      <p class="eyebrow">04 / Restart · after completion is recorded</p>
+      <h2>Open a new connection to the same slot</h2>
+      <svg class="slot-diagram" viewBox="0 0 1200 325" role="img" aria-labelledby="slot-restart-title slot-restart-desc">
+        <title id="slot-restart-title">A completed restart uses two saved values</title>
+        <desc id="slot-restart-desc">The control row says the scan is complete, so the new connector skips it. The slot stores its last confirmed WAL position. The new connection uses the same slot to resume regular CDC.</desc>
+        <defs>
+          <marker id="slot-restart-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M0 0 L10 5 L0 10 Z" class="diagram-arrowhead"/>
+          </marker>
+        </defs>
+        <text class="diagram-label" x="20" y="26">PostgreSQL keeps both values</text>
+        <text class="diagram-label" x="812" y="26">Connector after restart</text>
+        <rect class="diagram-box" x="20" y="48" width="540" height="95" rx="6"/>
+        <text class="diagram-heading" x="44" y="86">Control row for app_cdc</text>
+        <text class="diagram-caption" x="44" y="117">completed = true</text>
+        <path class="diagram-arrow" d="M577 95 H792" marker-end="url(#slot-restart-arrow)"/>
+        <rect class="diagram-box" x="812" y="48" width="368" height="95" rx="6"/>
+        <text class="diagram-heading" x="836" y="86">Skip the snapshot</text>
+        <text class="diagram-caption" x="836" y="117">No table scan</text>
+        <rect class="diagram-box" x="20" y="173" width="540" height="95" rx="6"/>
+        <text class="diagram-heading" x="44" y="211">Persistent slot app_cdc</text>
+        <text class="diagram-caption" x="44" y="242">confirmed_flush_lsn</text>
+        <path class="diagram-arrow" d="M577 220 H792" marker-end="url(#slot-restart-arrow)"/>
+        <rect class="diagram-box diagram-accent" x="812" y="173" width="368" height="95" rx="6"/>
+        <text class="diagram-heading" x="836" y="211">Resume regular CDC</text>
+        <text class="diagram-caption" x="836" y="242">From the confirmed position</text>
+      </svg>
+      <p class="takeaway">The completion flag controls the scan. The slot controls where WAL resumes.</p>
+      <p class="source"><a href="source.html?file=pq/replication/stream_online.go#streamOnline.setupReplication" target="_blank" rel="noopener">setupReplication</a> · <a href="source.html?file=pq/replication/stream_online.go#streamOnline.sink" target="_blank" rel="noopener">sink</a> · <a href="source.html?file=integration_test/online_snapshot_v1_test.go#TestOnlineSnapshotV1HandoffAndCompletedRestart" target="_blank" rel="noopener">TestOnlineSnapshotV1HandoffAndCompletedRestart</a></p>
+      <aside class="notes">
+        <p>Contrast this with handoff: a restart makes a new replication connection, but that connection uses the same existing slot. START_REPLICATION with 0/0 uses the slot's confirmed WAL position.</p>
+        <p>The completion update and replication feedback are independent. If the connector stops after Complete succeeds but before PostgreSQL receives newer feedback, CDC can replay some events. The connector still skips the scan. It does not use the completion flag to jump the WAL position.</p>
+      </aside>
+    </section>
+
+    <section id="tests">
+      <p class="eyebrow">04 / Evidence in the repository</p>
+      <h2>Use three tests for the walkthrough</h2>
+      <dl class="checks">
+        <div><dt>Change inside the window</dt><dd>Hold the HIGH update, change a selected row, and release HIGH. Check that the listener gets the update and no snapshot copy for that key.</dd></div>
+        <div><dt>Commit before LOW</dt><dd>Keep a commit out of a fresh SQL view. Check that bootstrap waits until it becomes visible.</dd></div>
+        <div><dt>Restart and handoff</dt><dd>Stop an incomplete scan to check replay. Check that final HIGH keeps the replication connection and that a completed restart skips the scan.</dd></div>
+      </dl>
+      <p class="source"><a href="source.html?file=integration_test/online_snapshot_v1_test.go#TestOnlineSnapshotV1HandoffAndCompletedRestart" target="_blank" rel="noopener">Overlap and handoff test</a> · <a href="source.html?file=integration_test/online_snapshot_v1_test.go#TestOnlineSnapshotV1WaitsForPreLowCommitVisibility" target="_blank" rel="noopener">Pre-LOW visibility test</a> · <a href="source.html?file=integration_test/online_snapshot_v1_test.go#TestOnlineSnapshotV1CrashRestartsIncompleteBootstrapAndReplaysWAL" target="_blank" rel="noopener">Incomplete restart test</a> · <a href="source.html?file=pq/replication/online_snapshot_test.go#TestOnlineHighEmitsOnlyUntouchedRowsBeforeNextCDCEvent" target="_blank" rel="noopener">Processor HIGH test</a></p>
+      <aside class="notes">
+        <p>Recommended code demo: show TestOnlineSnapshotV1HandoffAndCompletedRestart. Find holdOnlineV1High, the source UPDATE, and the assertion that key 1 has no snapshot DATA. Then show the same replication backend PID at BEGIN and END and the barrier for an unacknowledged END.</p>
+        <p>For the visibility gap, show TestOnlineSnapshotV1WaitsForPreLowCommitVisibility. For restart, show TestOnlineSnapshotV1CrashRestartsIncompleteBootstrapAndReplaysWAL. These describe what is asserted in the repository. This talk does not require a live database demo.</p>
+      </aside>
+    </section>
+
+    <section id="limits">
+      <p class="eyebrow">04 / Before we enable it · limits and cost</p>
+      <h2>Online is opt-in. Check the table first.</h2>
+      <div class="pair">
+        <div class="panel">
+          <h3>Only if the table fits</h3>
+          <p>PostgreSQL 14+ on the writable primary.</p>
+          <p>One <code>integer</code> or <code>bigint</code> primary key, <code>REPLICA IDENTITY FULL</code>.</p>
+          <p>No partitions, inheritance, row-level security, or generated columns.</p>
+          <p>Publication and slot are created by the DBA. No resnapshot, no failover slot.</p>
+        </div>
+        <div class="panel">
+          <h3>What it costs while it runs</h3>
+          <p>One event at a time: the reader waits for each listener ACK.</p>
+          <p>A slow listener keeps WAL on disk for longer.</p>
+          <p>An interrupted scan starts again from the first key. Events can repeat.</p>
+          <p>At most 4 MiB of raw row data per page, 1 MiB per row.</p>
+        </div>
+      </div>
+      <p class="takeaway">If the table does not fit, keep the offline strategy. It stays the default.</p>
+      <p class="source"><a href="source.html?file=config/config.go#SnapshotConfig.Validate" target="_blank" rel="noopener">SnapshotConfig.Validate</a> · <a href="../online-snapshot-v1.md">Operating conditions in the guide</a></p>
+      <aside class="notes">
+        <p>This is the decision slide. Ask the team to check their tables against the left panel before they request the online strategy. The restrictions come from the merge rule: eviction needs the old key, so the decoder must send the full old row, and the scan needs one ordered integer key.</p>
+        <p>Stress the cost panel: bootstrap delivery is serial by design, because the reader may not confirm WAL before the listener has handled it. Plan the snapshot window and watch WAL retention. Restart is safe but not free — the scan repeats, so the destination must tolerate repeated events.</p>
+      </aside>
+    </section>
+
+    <section id="benchmark-setup">
+      <p class="eyebrow">05 / Benchmark · how we measured</p>
+      <h2>Two databases. Same rows. Same load.</h2>
+      <div class="pair">
+        <div class="panel">
+          <h3>Setup</h3>
+          <p>PostgreSQL 16.15, two containers, <strong>100 million rows each</strong>.</p>
+          <p>Two connector instances: one online, one legacy. Chunk size 20,000 for both.</p>
+          <p>Write load runs while both snapshots run. Target: 20,000 updates/s per source.</p>
+        </div>
+        <div class="panel">
+          <h3>How a run ends</h3>
+          <p>When both snapshots finish, we commit one tombstone event and stop the load.</p>
+          <p>Each connector stops when it sees that event. Both sides process the same events, one to one.</p>
+          <p>Actual load: ~2,000 updates/s. The local load generator could not send more.</p>
+        </div>
+      </div>
+      <p class="takeaway">Read the results with care: one paired run, and the load did not stress either connector.</p>
+      <p class="source"><a href="https://ahtapot.stage.trendyol.com/p/7BLSjnyV8qu" target="_blank" rel="noopener">Benchmark report (AHTAPOT)</a></p>
+      <aside class="notes">
+        <p>Explain the tombstone method: it gives both connectors the same finish line. Because the legacy connector delivers CDC only after its snapshot, the tombstone also shows how long its backlog takes to drain. Both streams closed at about 1,418 seconds by design.</p>
+        <p>Be open about the weak point: the report target was 20,000 updates per second, but the generator on the local machine sustained only about 2,044 per second online and 1,885 legacy. We need a stronger load generator and a rerun before we claim limits. The next slide separates the stable result from the one that varied.</p>
+      </aside>
+    </section>
+
+    <section id="benchmark-results">
+      <p class="eyebrow">05 / Benchmark · results from the report</p>
+      <h2>The win is fresh CDC and less WAL</h2>
+      <dl class="checks compact">
+        <div><dt>First CDC event</dt><dd><strong>Online 0.21 s</strong> · Legacy 1,384 s — legacy waits for snapshot end.</dd></div>
+        <div><dt>Peak retained WAL</dt><dd><strong>Online 1.03 GiB</strong> · Legacy 29.96 GiB — about 29× less, in every run.</dd></div>
+        <div><dt>Snapshot END</dt><dd>Online 1,146 s · Legacy 1,383 s here. It varied between runs — not proven.</dd></div>
+        <div><dt>Rows delivered, full window</dt><dd>71,993 vs 72,159 rows/s — the same. Online used more CPU.</dd></div>
+      </dl>
+      <p class="takeaway">Online does not win on raw rows per second. It wins because CDC flows from the start and the slot keeps far less WAL.</p>
+      <p class="source"><a href="https://ahtapot.stage.trendyol.com/p/7BLSjnyV8qu" target="_blank" rel="noopener">Full charts: backlog, WAL, CPU (AHTAPOT)</a></p>
+      <aside class="notes">
+        <p>Walk the rows in order. First CDC is the user-visible win: with legacy, a change that commits in the first second arrives after about 23 minutes. WAL is the operations win: legacy kept up to 29.96 GiB because its slot could not advance during the snapshot; online kept 1.03 GiB.</p>
+        <p>Then be precise about what we did not win: end-to-end delivery is the same at about 72,000 rows per second, and the online connector used more CPU. Online also ended its snapshot about 4 minutes earlier here, but that moved between runs, so treat it as an anomaly until the rerun with a stronger load generator.</p>
+      </aside>
+    </section>
+
+    <section id="summary" class="divider">
+      <p class="eyebrow">Takeaways</p>
+      <h2>Use the log to decide<br>which copies are safe.</h2>
+      <ol class="steps">
+        <li>Check visibility through LOW before the PostgreSQL query.</li>
+        <li>Send changes in log order. At HIGH, send only untouched copies.</li>
+        <li>Acknowledge END durably. Prepare the listener for replay.</li>
+      </ol>
+      <p class="source"><a href="https://arxiv.org/pdf/2010.12597">Andreakis and Papapanagiotou, DBLog (2020), §3.2–3.3</a> · <a href="../online-snapshot-v1.md">Repository guide</a></p>
+      <aside class="notes">
+        <p>Recap the example: UPDATE 42, DELETE 43, snapshot 44, and then UPDATE 44. Ask which part of the proof fails if the SELECT reads from a replica that is behind the primary. The answer is the visibility of the prefix before LOW.</p>
+        <p>Close with the ask: review the limits slide for your tables, and tell us which service wants to try the online strategy first. For questions, use the reference slides for startup queries, configuration limits, or ownership of each method.</p>
+      </aside>
+    </section>
+
+    <section id="startup-sql">
+      <p class="eyebrow">06 · Reference A / Startup SQL · connection and slot</p>
+      <h2>Start replication and admit the slot</h2>
+      <pre class="dense"><code>IDENTIFY_SYSTEM
+START_REPLICATION SLOT "app_cdc" LOGICAL 0/0
+  (proto_version '2', messages 'false', streaming 'false',
+   publication_names '"app_cdc"')
+
+SELECT c.scope, c.completed, c.initial_lsn = s.confirmed_flush_lsn,
+       s.confirmed_flush_lsn::text
+FROM public.cdc_online_snapshot c
+JOIN pg_replication_slots s ON s.slot_name = c.slot_name
+WHERE c.slot_name = $1 AND s.active AND NOT s.temporary
+  AND s.slot_type = 'logical' AND s.plugin = 'pgoutput'
+  AND s.database = current_database()
+  AND COALESCE(s.wal_status, '') NOT IN ('', 'lost')
+  AND COALESCE((to_jsonb(s)-&gt;&gt;'failover')::boolean, false) = false;
+
+UPDATE public.cdc_online_snapshot SET scope = $1
+WHERE slot_name = $2 AND scope = $3;</code></pre>
+      <p class="source"><a href="source.html?file=pq/replication/replication.go#Replication.startWithOptions" target="_blank" rel="noopener">Replication.startWithOptions</a> · <a href="source.html?file=pq/snapshot/online_v1.go#Online.admit" target="_blank" rel="noopener">admit</a></p>
+      <aside class="notes">
+        <p>The first two commands use the replication protocol. IDENTIFY_SYSTEM gives the system identifier, timeline, current WAL position, and database name. The example uses the default protocol 2. At 0/0, PostgreSQL starts logical decoding from the slot's confirmed flush position.</p>
+        <p>The SQL UPDATE is not unconditional. admit issues it only when the old scope and confirmed position satisfy the checks. The update must affect exactly one row.</p>
+      </aside>
+    </section>
+
+    <section id="startup-catalog">
+      <p class="eyebrow">06 · Reference B / Startup SQL · primary and catalog</p>
+      <h2>Check where and what to read</h2>
+      <pre class="dense"><code>SELECT current_setting('server_version_num')::integer,
+       NOT pg_is_in_recovery()
+         AND NOT current_setting('transaction_read_only')::boolean,
+       CASE WHEN NOT pg_is_in_recovery()
+       THEN ('x' || substr(pg_walfile_name(pg_current_wal_lsn()), 1, 8))
+            ::bit(32)::int END;
+SET synchronous_commit = local;
+SET default_transaction_isolation = 'read committed';
+
+SELECT NOT puballtables AND pubinsert AND pubupdate
+       AND pubdelete AND pubtruncate
+FROM pg_publication WHERE pubname = $1;
+
+-- Visibility connection: check the server timeout.
+SELECT setting FROM pg_settings WHERE name = 'wal_sender_timeout';</code></pre>
+      <p class="source"><a href="#/table-sql">Table catalog query</a> · <a href="source.html?file=pq/snapshot/online_v1.go#validateOnlinePrimary" target="_blank" rel="noopener">validateOnlinePrimary</a> · <a href="source.html?file=pq/snapshot/online_v1.go#validateOnlinePublication" target="_blank" rel="noopener">validateOnlinePublication</a> · <a href="source.html?file=pq/replication/visibility.go#newVisibilityGuard" target="_blank" rel="noopener">newVisibilityGuard</a></p>
+      <aside class="notes">
+        <p>On PostgreSQL 15 or later, OpenOnline queries pg_publication_namespace and pg_publication to reject schema-wide publication. loadTables joins pg_publication_tables with pg_publication, pg_namespace, pg_class, and pg_publication_rel. It rejects row filters and column lists and checks pg_inherits, pg_attribute, and pg_index to validate the selected tables.</p>
+        <p>The visibility connection also checks recovery and timeline and runs an initial snapshot poll. If wal_sender_timeout is not zero, the guard timeout must be less than half that value. Keep the status update interval shorter than the server timeout.</p>
+      </aside>
+    </section>
+
+    <section id="table-sql">
+      <p class="eyebrow">06 · Reference C / Startup SQL · table catalog</p>
+      <h2>Find the table and test its properties</h2>
+      <pre class="dense"><code>SELECT n.nspname, c.relname, c.oid,
+       pr.prrelid IS NOT NULL AND to_jsonb(pr)-&gt;&gt;'prqual' IS NULL
+                            AND to_jsonb(pr)-&gt;&gt;'prattrs' IS NULL,
+       c.relkind = 'r' AND c.relpersistence = 'p' AND NOT c.relispartition
+           AND NOT (c.relrowsecurity OR c.relforcerowsecurity)
+           AND NOT EXISTS (SELECT 1 FROM pg_inherits i WHERE c.oid IN (i.inhparent, i.inhrelid))
+           AND NOT EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attgenerated &lt;&gt; ''),
+       c.relreplident::text,
+       COALESCE((SELECT a.attname FROM pg_index i JOIN pg_attribute a
+                 ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+                 WHERE i.indrelid = c.oid AND i.indisprimary AND i.indnkeyatts = 1
+                   AND a.atttypid IN (23, 20)), '')
+FROM pg_publication_tables pt
+JOIN pg_publication p ON p.pubname = pt.pubname
+JOIN pg_namespace n ON n.nspname = pt.schemaname
+JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = pt.tablename
+LEFT JOIN pg_publication_rel pr ON pr.prpubid = p.oid AND pr.prrelid = c.oid
+WHERE p.pubname = $1 ORDER BY n.nspname, c.relname;</code></pre>
+      <p class="source"><a href="source.html?file=pq/snapshot/online_v1.go#Online.queryPublicationTables" target="_blank" rel="noopener">queryPublicationTables · SQL</a> · <a href="source.html?file=pq/snapshot/online_v1.go#Online.loadTables" target="_blank" rel="noopener">loadTables · Go checks on the returned rows</a></p>
+      <aside class="notes">
+        <p>Read the SELECT list in four parts: identify the relation; check that its publication entry has no filter or column list; validate that the table is a regular logged table; and find the replica identity and primary key.</p>
+        <p>Type OID 23 means integer. Type OID 20 means bigint. The code checks that the replica-identity value is f, which means FULL, for each scanned table. It sorts by schema and table name to make the scan order and scope calculation deterministic.</p>
+      </aside>
+    </section>
+
+    <section id="config">
+      <p class="eyebrow">06 · Reference D / Configuration and limits</p>
+      <h2>Enable the online strategy</h2>
+      <div class="pair">
+        <pre><code>publication:
+  name: app_cdc
+  createIfNotExists: false
+slot:
+  name: app_cdc
+  createIfNotExists: false
+snapshot:
+  enabled: true
+  mode: initial
+  strategy: online
+  chunkSize: 1000</code></pre>
+        <div class="panel">
+          <h3>Bootstrap limits</h3>
+          <p>WAL frame: 1 MiB</p>
+          <p>Raw row: 1 MiB</p>
+          <p>Raw data per page: 4 MiB</p>
+          <p>ACK wait: 30 s per event</p>
+          <p>Snapshot SQL: 10 s per operation context</p>
+        </div>
+      </div>
+      <p class="source"><a href="source.html?file=config/config.go#Config.Validate" target="_blank" rel="noopener">Config.Validate</a> · <a href="source.html?file=config/config.go#SnapshotConfig.Validate" target="_blank" rel="noopener">SnapshotConfig.Validate</a> · <a href="../online-snapshot-v1.md">Limits and operating conditions</a></p>
+      <aside class="notes">
+        <p>Offline is still the default. Online requires enabled initial mode. It does not support resnapshot, automatic publication or slot creation, failover slots, or TimescaleDB integration. A limit stops bootstrap if a frame or one row is too large. A page that reaches the byte limit can continue with another page.</p>
+        <p>A slow listener can increase WAL retention. Its callback must honor cancellation. The ACK context is not a way to interrupt arbitrary listener work.</p>
+      </aside>
+    </section>
+
+    <section id="source-map">
+      <p class="eyebrow">06 · Reference E / Source map</p>
+      <h2>Which method owns each step?</h2>
+      <dl class="checks compact">
+        <div><dt><a href="source.html?file=pq/replication/stream_online.go" target="_blank" rel="noopener">stream_online.go</a></dt><dd><a href="source.html?file=pq/replication/stream_online.go#streamOnline.Open" target="_blank" rel="noopener"><code>Open</code></a>, <a href="source.html?file=pq/replication/stream_online.go#streamOnline.setupReplication" target="_blank" rel="noopener"><code>setupReplication</code></a>, <a href="source.html?file=pq/replication/stream_online.go#streamOnline.sink" target="_blank" rel="noopener"><code>sink</code></a>, <a href="source.html?file=pq/replication/stream_online.go#streamOnline.openBootstrapGuard" target="_blank" rel="noopener"><code>openBootstrapGuard</code></a>, <a href="source.html?file=pq/replication/stream_online.go#streamOnline.handoff" target="_blank" rel="noopener"><code>handoff</code></a></dd></div>
+        <div><dt><a href="source.html?file=pq/snapshot/online_v1.go" target="_blank" rel="noopener">online_v1.go</a></dt><dd><a href="source.html?file=pq/snapshot/online_v1.go#OpenOnline" target="_blank" rel="noopener"><code>OpenOnline</code></a>, <a href="source.html?file=pq/snapshot/online_v1.go#Online.loadTables" target="_blank" rel="noopener"><code>loadTables</code></a>, <a href="source.html?file=pq/snapshot/online_v1.go#Online.admit" target="_blank" rel="noopener"><code>admit</code></a>, <a href="source.html?file=pq/snapshot/online_v1.go#Online.BeginChunk" target="_blank" rel="noopener"><code>BeginChunk</code></a>, <a href="source.html?file=pq/snapshot/online_v1.go#Online.ReadChunk" target="_blank" rel="noopener"><code>ReadChunk</code></a>, <a href="source.html?file=pq/snapshot/online_v1.go#Online.readPage" target="_blank" rel="noopener"><code>readPage</code></a>, <a href="source.html?file=pq/snapshot/online_v1.go#Online.Complete" target="_blank" rel="noopener"><code>Complete</code></a></dd></div>
+        <div><dt><a href="source.html?file=pq/replication/online_snapshot.go" target="_blank" rel="noopener">online_snapshot.go</a></dt><dd><a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.sinkLoop" target="_blank" rel="noopener"><code>sinkLoop</code></a>, <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.handlePayload" target="_blank" rel="noopener"><code>handlePayload</code></a>, <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.processMessage" target="_blank" rel="noopener"><code>processMessage</code></a>, <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.commit" target="_blank" rel="noopener"><code>commit</code></a>, <a href="source.html?file=pq/replication/online_snapshot.go#onlineProcessor.deliver" target="_blank" rel="noopener"><code>deliver</code></a>, <a href="source.html?file=pq/replication/online_snapshot.go#onlineWindow.indexRows" target="_blank" rel="noopener"><code>indexRows</code></a>, <a href="source.html?file=pq/replication/online_snapshot.go#onlineWindow.evict" target="_blank" rel="noopener"><code>evict</code></a></dd></div>
+        <div><dt>Visibility checks</dt><dd><a href="source.html?file=pq/replication/visibility.go#visibilityGuard.wait" target="_blank" rel="noopener"><code>visibilityGuard.wait</code></a> (bootstrap) · <a href="source.html?file=pq/replication/gate.go#transactionGate.Wait" target="_blank" rel="noopener"><code>transactionGate.Wait</code></a> (regular CDC)</dd></div>
+      </dl>
+      <aside class="notes">
+        <p>Suggested reading order: streamOnline.Open for ownership, BeginChunk and ReadChunk for SQL, onlineProcessor.commit for ordering and progress, onlineWindow.evict for collisions, and visibilityGuard.wait for PostgreSQL semantics.</p>
+      </aside>
+    </section>
+  </div>
+</div>
+<script src="node_modules/reveal.js/dist/reveal.js"></script>
+<script src="node_modules/reveal.js/plugin/notes/notes.js"></script>
+<script>
+  Reveal.initialize({
+    width: 1280,
+    height: 720,
+    margin: 0.06,
+    hash: true,
+    slideNumber: 'c/t',
+    transition: 'none',
+    backgroundTransition: 'none',
+    pdfSeparateFragments: false,
+    plugins: [RevealNotes]
+  });
+</script>
+</body>
+</html>

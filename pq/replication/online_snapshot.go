@@ -19,11 +19,18 @@ import (
 
 const onlineAckTimeout = 30 * time.Second
 
+type onlineSnapshot interface {
+	BeginChunk(context.Context) (*snapshot.OnlineChunk, error)
+	ReadChunk(context.Context, *snapshot.OnlineChunk) error
+	SaveCheckpoint(context.Context, *snapshot.OnlineChunk) error
+	ControlOID() uint32
+}
+
 // onlineProcessor reads and delivers one event at a time during bootstrap. It
 // stops after final HIGH's COMMIT, without reading ahead of the normal sink.
 type onlineProcessor struct {
 	stream    *stream
-	snapshot  *snapshot.Online
+	snapshot  onlineSnapshot
 	guard     *visibilityGuard
 	window    *onlineWindow
 	marker    string
@@ -215,7 +222,7 @@ func (p *onlineProcessor) commit(ctx context.Context, msg *format.Commit) error 
 		if p.window.open {
 			return errors.New("duplicate online snapshot LOW")
 		}
-		// The same reader consumes LOW only after checking the WAL prefix.
+
 		// Later WAL remains on the slot while we read the page and write HIGH.
 		if err := p.readChunk(ctx); err != nil {
 			return err
@@ -225,40 +232,55 @@ func (p *onlineProcessor) commit(ctx context.Context, msg *format.Commit) error 
 		if !p.window.open {
 			return errors.New("online snapshot HIGH arrived without LOW")
 		}
-		rows := p.window.chunk.Rows
+
+		chunk := p.window.chunk
+		rows := chunk.Rows
 		last := len(rows) - 1
 		for last >= 0 && rows[last] == nil {
 			last--
 		}
+
 		for i, row := range rows {
 			if row == nil { // Evicted by a committed change.
 				continue
 			}
 			row.LSN = msg.CommitLSN
-			row.IsLast = i == last && p.window.chunk.Last
+			row.IsLast = i == last && chunk.Last
 			if err := p.deliver(ctx, &Message{message: row}); err != nil {
 				return err
 			}
 		}
-		isFinalChunk := p.window.chunk.Last
-		p.window = nil
-		if isFinalChunk {
+
+		if chunk.Last {
 			if err := p.deliver(ctx, &Message{message: &format.Snapshot{
 				EventType: format.SnapshotEventTypeEnd, LSN: msg.CommitLSN, ServerTime: msg.CommitTime,
 			}}); err != nil {
 				return err
 			}
-			if err := p.snapshot.Complete(ctx); err != nil {
-				return err
-			}
-			p.done = true
 		}
+
+		if err := p.snapshot.SaveCheckpoint(ctx, chunk); err != nil {
+			return err
+		}
+		p.window = nil
+		p.done = chunk.Last
 	}
-	p.marker = ""
+
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
 	p.stream.updateBootstrapPosition(msg.TransactionEndLSN)
+	if p.marker != "" {
+		// Send feedback at LOW and HIGH instead of waiting for the next periodic update.
+		// This reduces the chance of replaying CDC changes older than an emitted
+		// snapshot row. Replay is still possible if PostgreSQL has not advanced the slot.
+		if err := p.stream.sendStandbyStatusUpdate(ctx); err != nil {
+			return fmt.Errorf("error on sending confirmedXLogPos on %s marker, %v", p.marker, err)
+		}
+	}
+
+	p.marker = ""
 	return nil
 }
 

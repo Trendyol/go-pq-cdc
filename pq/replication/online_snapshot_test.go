@@ -18,6 +18,7 @@ import (
 	"github.com/Trendyol/go-pq-cdc/pq/message/format"
 	"github.com/Trendyol/go-pq-cdc/pq/snapshot"
 	"github.com/jackc/pgx/v5/pgproto3"
+	"github.com/stretchr/testify/require"
 )
 
 type blockedOnlineStartup struct {
@@ -87,6 +88,15 @@ func TestOnlineHandlePayloadSkipsTypeButNotMalformedWAL(t *testing.T) {
 	}
 }
 
+type onlineDeliverySnapshot struct {
+	onlineSnapshot // This test supplies the chunk, so it never calls BeginChunk or ReadChunk.
+}
+
+func (onlineDeliverySnapshot) ControlOID() uint32 { return 100 }
+func (onlineDeliverySnapshot) SaveCheckpoint(context.Context, *snapshot.OnlineChunk) error {
+	return nil
+}
+
 func TestOnlineHighEmitsOnlyUntouchedRowsBeforeNextCDCEvent(t *testing.T) {
 	logger.InitLogger(logger.NewSlog(slog.LevelError))
 	ctx := context.Background()
@@ -115,7 +125,8 @@ func TestOnlineHighEmitsOnlyUntouchedRowsBeforeNextCDCEvent(t *testing.T) {
 	if err := w.indexRows(); err != nil {
 		t.Fatal(err)
 	}
-	p := onlineProcessor{stream: s, window: w}
+	s.conn = &standbyCaptureConn{fe: pgproto3.NewFrontend(bytes.NewReader(nil), io.Discard)}
+	p := onlineProcessor{stream: s, snapshot: onlineDeliverySnapshot{}, window: w}
 	for _, m := range []any{
 		&format.Update{
 			TableNamespace: "public", TableName: "items", OldTupleType: format.UpdateTupleTypeOld,
@@ -143,6 +154,110 @@ func TestOnlineHighEmitsOnlyUntouchedRowsBeforeNextCDCEvent(t *testing.T) {
 	}
 	if p.window != nil || p.done || s.LoadConfirmedXLogPos() != 22 {
 		t.Fatalf("window closed = %v, bootstrap done = %v, confirmed = %v", p.window == nil, p.done, s.LoadConfirmedXLogPos())
+	}
+}
+
+type watermarkTestSnapshot struct {
+	onlineDeliverySnapshot
+	read func() error
+	save func() error
+}
+
+func (s watermarkTestSnapshot) ReadChunk(context.Context, *snapshot.OnlineChunk) error {
+	return s.read()
+}
+
+func (s watermarkTestSnapshot) SaveCheckpoint(context.Context, *snapshot.OnlineChunk) error {
+	return s.save()
+}
+
+func TestOnlineCommitSendsImmediateWatermarkFeedback(t *testing.T) {
+	logger.InitLogger(logger.NewSlog(slog.LevelError))
+	for _, marker := range []string{"low", "high", ""} {
+		name := marker
+		if name == "" {
+			name = "ordinary commit"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, conn := newStatusStream(0) // No periodic feedback.
+			var steps []string
+			s.listenerFunc = func(l *ListenerContext) {
+				require.Zero(t, conn.writeCount(), "feedback must not precede the row ACK")
+				require.NoError(t, l.Ack())
+				steps = append(steps, "row ACK")
+			}
+			p := onlineProcessor{
+				stream: s,
+				marker: marker,
+				window: &onlineWindow{open: marker == "high", chunk: &snapshot.OnlineChunk{
+					Key: "id", Rows: []*format.Snapshot{{Data: map[string]any{"id": int64(1)}}},
+				}},
+				snapshot: watermarkTestSnapshot{
+					read: func() error {
+						require.Zero(t, conn.writeCount(), "feedback must not precede the chunk read")
+						steps = append(steps, "read chunk")
+						return nil
+					},
+					save: func() error {
+						require.Zero(t, conn.writeCount(), "feedback must not precede the checkpoint")
+						steps = append(steps, "save checkpoint")
+						return nil
+					},
+				},
+			}
+			require.NoError(t, p.commit(t.Context(), &format.Commit{CommitLSN: 195, TransactionEndLSN: 200}))
+			require.Equal(t, pq.LSN(200), s.LoadConfirmedXLogPos())
+			require.Empty(t, p.marker)
+			writes, _ := conn.snapshot()
+			switch marker {
+			case "low":
+				require.Equal(t, []string{"read chunk"}, steps)
+			case "high":
+				require.Equal(t, []string{"row ACK", "save checkpoint"}, steps)
+			default:
+				require.Empty(t, steps)
+				require.Empty(t, writes, "ordinary commits leave feedback to the status updater")
+				return
+			}
+			require.Len(t, writes, 1)
+			_, flushed, applied := decodeStatusUpdate(t, writes[0])
+			require.Equal(t, uint64(200), flushed)
+			require.Equal(t, uint64(200), applied)
+		})
+	}
+}
+
+func TestOnlineCommitHandlesWatermarkFeedbackFailures(t *testing.T) {
+	logger.InitLogger(logger.NewSlog(slog.LevelError))
+	stepErr := errors.New("snapshot step failed")
+	writeErr := errors.New("feedback write failed")
+	for _, tt := range []struct {
+		name, marker               string
+		readErr, saveErr, writeErr error
+		wantError                  string
+		wantConfirmed              pq.LSN
+	}{
+		{name: "failed LOW read", marker: "low", readErr: stepErr, wantError: stepErr.Error(), wantConfirmed: 42},
+		{name: "failed HIGH checkpoint", marker: "high", saveErr: stepErr, wantError: stepErr.Error(), wantConfirmed: 42},
+		{name: "failed feedback write", marker: "high", writeErr: writeErr, wantError: writeErr.Error(), wantConfirmed: 200},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, conn := newStatusStream(0)
+			conn.setWriteErr(tt.writeErr)
+			p := onlineProcessor{
+				stream: s,
+				marker: tt.marker,
+				window: &onlineWindow{open: tt.marker == "high", chunk: &snapshot.OnlineChunk{}},
+				snapshot: watermarkTestSnapshot{
+					read: func() error { return tt.readErr },
+					save: func() error { return tt.saveErr },
+				},
+			}
+			err := p.commit(t.Context(), &format.Commit{CommitLSN: 195, TransactionEndLSN: 200})
+			require.ErrorContains(t, err, tt.wantError)
+			require.Zero(t, conn.writeCount())
+			require.Equal(t, tt.wantConfirmed, s.LoadConfirmedXLogPos())
+		})
 	}
 }
 

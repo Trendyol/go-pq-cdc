@@ -299,6 +299,54 @@ func TestOnlineSnapshotV1HandoffAndCompletedRestart(t *testing.T) {
 	stopOnlineV1Connector(t, restarted, restartedDone)
 }
 
+func TestOnlineSnapshotV1BackfillsNewTableAfterCompletion(t *testing.T) {
+	ctx := t.Context()
+	f := newOnlineV1Fixture(t, ctx, "add_table")
+	// Start with only the int8 table selected. The newly selected int4 table
+	// sorts before it, so resuming at a single global cursor would skip it.
+	initial := f.cfg
+	initial.Snapshot.Tables = f.cfg.Snapshot.Tables[1:]
+	initial.Publication.Tables = f.cfg.Publication.Tables[1:]
+	_, err := f.db.Exec(ctx, "ALTER PUBLICATION "+f.publication+" DROP TABLE public."+f.int4Table)
+	require.NoError(t, err)
+	scan := func(cfg config.Config) []string {
+		t.Helper()
+		events := make(chan *format.Snapshot, 16)
+		connector, done := startOnlineV1Connector(t, ctx, cfg, func(l *replication.ListenerContext) {
+			if err := l.Ack(); err != nil {
+				return
+			}
+			if event, ok := l.Message.(*format.Snapshot); ok {
+				events <- event
+			}
+		})
+		deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		var tables []string
+		for {
+			select {
+			case event := <-events:
+				switch event.EventType {
+				case format.SnapshotEventTypeData:
+					tables = append(tables, event.Table)
+				case format.SnapshotEventTypeEnd:
+					require.Eventually(t, func() bool {
+						return onlineV1Completed(t, ctx, f.db, f.slot)
+					}, 5*time.Second, 25*time.Millisecond)
+					stopOnlineV1Connector(t, connector, done)
+					return tables
+				}
+			case <-deadline.Done():
+				t.Fatal("snapshot did not finish")
+			}
+		}
+	}
+	require.Equal(t, []string{f.int8Table}, scan(initial))
+	_, err = f.db.Exec(ctx, "ALTER PUBLICATION "+f.publication+" ADD TABLE public."+f.int4Table)
+	require.NoError(t, err)
+	require.Equal(t, []string{f.int4Table, f.int4Table}, scan(f.cfg))
+}
+
 func TestOnlineSnapshotV1WaitsForPreLowCommitVisibility(t *testing.T) {
 	ctx := t.Context()
 	f := newOnlineV1Fixture(t, ctx, "visibility")
@@ -344,7 +392,7 @@ func TestOnlineSnapshotV1WaitsForPreLowCommitVisibility(t *testing.T) {
 		return err == nil && waiting
 	}, 5*time.Second, 25*time.Millisecond, "writer must flush its commit to WAL before it becomes visible")
 
-	f.cfg.StatusUpdateInterval = new(100 * time.Millisecond)
+	f.cfg.StatusUpdateInterval = new(time.Duration)
 	updates := make(chan pq.LSN, 1)
 	snapshotValues := make(chan any, 1)
 	c, stopped := startOnlineV1Connector(t, ctx, f.cfg, func(l *replication.ListenerContext) {
@@ -383,6 +431,10 @@ func TestOnlineSnapshotV1WaitsForPreLowCommitVisibility(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("snapshot did not resume after the transaction became visible")
 	}
+	require.Eventually(t, func() bool {
+		confirmed, err := onlineV1ConfirmedLSN(ctx, f.db, f.slot)
+		return err == nil && confirmed > commitLSN
+	}, 5*time.Second, 25*time.Millisecond, "marker feedback must advance the slot even without periodic feedback")
 	stopOnlineV1Connector(t, c, stopped)
 }
 
@@ -417,9 +469,13 @@ func holdOnlineV1High(t *testing.T, ctx context.Context, f *onlineV1Fixture) fun
 	}
 }
 
-func TestOnlineSnapshotV1CrashRestartsIncompleteBootstrapAndReplaysWAL(t *testing.T) {
+func TestOnlineSnapshotV1CrashResumesAfterAcknowledgedChunk(t *testing.T) {
 	ctx := t.Context()
 	f := newOnlineV1Fixture(t, ctx, "crash")
+	_, err := f.db.Exec(ctx, "ALTER PUBLICATION "+f.publication+" DROP TABLE public."+f.int8Table)
+	require.NoError(t, err)
+	_, err = f.db.Exec(ctx, "UPDATE public.online_v1_i4_crash SET payload = $1 WHERE id = 1", "checkpointed")
+	require.NoError(t, err)
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^$")
 	cmd.Env = append(os.Environ(),
 		replicationDisconnectHelperEnv+"=1", onlineSnapshotCrashHelperEnv+"=1",
@@ -427,8 +483,8 @@ func TestOnlineSnapshotV1CrashRestartsIncompleteBootstrapAndReplaysWAL(t *testin
 		"CDC_TEST_SLOT="+f.slot, "CDC_TEST_PUBLICATION="+f.publication,
 		"CDC_TEST_METRIC_PORT=18084")
 	child := startCapturedTestProcess(t, cmd)
-	require.NoError(t, waitForHelperReady(child.stdout, 15*time.Second), "child must reach the first unacknowledged DATA")
-	_, err := f.db.Exec(ctx, fmt.Sprintf("INSERT INTO public.%s(id,payload) VALUES (3,'unconfirmed')", f.int4Table))
+	require.NoError(t, waitForHelperReady(child.stdout, 15*time.Second), "child must reach the second chunk without acknowledging it")
+	_, err = f.db.Exec(ctx, "INSERT INTO public.online_v1_i4_crash(id,payload) VALUES (3,$1)", "unconfirmed")
 	require.NoError(t, err)
 	killCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -438,12 +494,24 @@ func TestOnlineSnapshotV1CrashRestartsIncompleteBootstrapAndReplaysWAL(t *testin
 		return err == nil && !active
 	}, 5*time.Second, 100*time.Millisecond)
 	require.False(t, onlineV1Completed(t, ctx, f.db, f.slot))
+	_, err = f.db.Exec(ctx, "ALTER PUBLICATION "+f.publication+" ADD TABLE public."+f.int8Table)
+	require.NoError(t, err)
 
+	newTableRows := make(chan int64, 16)
 	restartedSnapshot := make(chan format.SnapshotEventType, 16)
+	firstTableRows := make(chan int32, 16)
 	replayed := make(chan struct{}, 1)
 	restartHandler := func(lCtx *replication.ListenerContext) {
 		switch msg := lCtx.Message.(type) {
 		case *format.Snapshot:
+			if msg.EventType == format.SnapshotEventTypeData {
+				switch msg.Table {
+				case f.int4Table:
+					firstTableRows <- msg.Data["id"].(int32)
+				case f.int8Table:
+					newTableRows <- msg.Data["id"].(int64)
+				}
+			}
 			restartedSnapshot <- msg.EventType
 		case *format.Insert:
 			if msg.TableName == f.int4Table && msg.Decoded["id"] == int32(3) {
@@ -463,6 +531,18 @@ func TestOnlineSnapshotV1CrashRestartsIncompleteBootstrapAndReplaysWAL(t *testin
 	case <-replayed:
 	case <-time.After(10 * time.Second):
 		t.Fatal("unconfirmed committed WAL was not replayed after the crash")
+	}
+	select {
+	case id := <-firstTableRows:
+		require.Equal(t, int32(2), id, "restart must skip the checkpointed row but retry the unacknowledged row")
+	case <-time.After(10 * time.Second):
+		t.Fatal("unacknowledged snapshot row was not retried")
+	}
+	select {
+	case id := <-newTableRows:
+		require.Equal(t, int64(10_000_000_000), id, "restart must also scan the newly published table")
+	case <-time.After(10 * time.Second):
+		t.Fatal("new table was not scanned")
 	}
 	stopOnlineV1Connector(t, restarted, restartedDone)
 }
@@ -500,7 +580,8 @@ func newOnlineV1Fixture(t *testing.T, ctx context.Context, suffix string) *onlin
 			scope text NOT NULL DEFAULT '',
 			token text NOT NULL DEFAULT '',
 			phase text NOT NULL DEFAULT '',
-			completed boolean NOT NULL DEFAULT false
+			completed boolean NOT NULL DEFAULT false,
+			table_checkpoints jsonb NOT NULL DEFAULT '{}'::jsonb
 		)`)
 	require.NoError(t, err)
 	_, err = db.Exec(ctx, fmt.Sprintf(`

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/Trendyol/go-pq-cdc/pq/message/format"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const (
@@ -21,26 +23,44 @@ const (
 	onlinePageCap = 4 << 20
 )
 
-// A slot admitted under this scope only confirms transactions after checking visibility.
-const visibleScopePrefix = "visible:"
-
 // OnlineChunk contains the selected rows and the token shared by its LOW/HIGH markers.
 type OnlineChunk struct {
 	Schema, Table, Key, Token string
 	Rows                      []*format.Snapshot
 	Last                      bool
+	upper, cursor             *int64
+	tableDone                 bool
 }
 
 type onlineTable struct {
 	schema, name, key string
 	oid               uint32
 	upper, cursor     *int64
+	done              bool
 }
 
-// Online owns the SQL connection and in-memory keyset cursor for one slot session.
+type onlineTableCheckpoint struct {
+	Cursor *int64 `json:"cursor"`
+	Upper  *int64 `json:"upper"`
+	Done   bool   `json:"done"`
+}
+
+func (t onlineTable) checkpointKey() string {
+	return fmt.Sprintf("%q.%q:%d:%q", t.schema, t.name, t.oid, t.key)
+}
+
+type onlineSQLConn interface {
+	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+	QueryRow(context.Context, string, ...any) pgx.Row
+	TypeMap() *pgtype.Map
+	Close(context.Context) error
+}
+
+// Online owns the SQL connection and keyset cursor for one slot session.
 // Only the ordered replication processor uses it after OpenOnline.
 type Online struct {
-	conn        *pgx.Conn
+	conn        onlineSQLConn
 	tables      []onlineTable
 	slot, scope string
 	controlOID  uint32
@@ -76,14 +96,15 @@ func OpenOnline(ctx context.Context, cfg config.Config, source *pq.IdentifySyste
 	if err != nil {
 		return nil, fmt.Errorf("probe online snapshot primary: %w", err)
 	}
+
 	isSupportedPrimary := version >= 140000 && primary
 	isSameSource := source != nil && timeline == source.Timeline && cfg.Database == source.Database
 	if !isSupportedPrimary || !isSameSource {
 		err = errors.New("online snapshot requires the same PostgreSQL 14+ writable primary for SQL and replication")
 		return nil, err
 	}
-	// Flush control writes locally, without waiting on this same replication
-	// reader if the primary also uses synchronous replication.
+
+	// Control writes must reach local WAL without waiting for standby feedback.
 	if _, err = conn.Exec(ctx, "SET synchronous_commit = local; SET default_transaction_isolation = 'read committed'"); err != nil {
 		return nil, err
 	}
@@ -104,12 +125,10 @@ func OpenOnline(ctx context.Context, cfg config.Config, source *pq.IdentifySyste
 	if err = o.loadTables(ctx, cfg); err != nil {
 		return nil, err
 	}
+
 	scope := sha256.New()
 	fmt.Fprintf(scope, "%q/%d/%q/%q/%d", source.SystemID, source.Timeline, source.Database, cfg.Publication.Name, o.controlOID)
-	for _, t := range o.tables {
-		fmt.Fprintf(scope, "/%q.%q:%d:%q", t.schema, t.name, t.oid, t.key)
-	}
-	o.scope = visibleScopePrefix + fmt.Sprintf("%x", scope.Sum(nil))
+	o.scope = fmt.Sprintf("%x", scope.Sum(nil))
 	if err = o.admit(ctx); err != nil {
 		return nil, err
 	}
@@ -205,36 +224,73 @@ func (o *Online) loadTables(ctx context.Context, cfg config.Config) error {
 
 func (o *Online) admit(ctx context.Context) error {
 	var storedScope, confirmed string
+	var checkpoints map[string]onlineTableCheckpoint
 	var atInitial bool
 	err := o.conn.QueryRow(ctx, `
-		SELECT c.scope, c.completed, c.initial_lsn = s.confirmed_flush_lsn, s.confirmed_flush_lsn::text
+		SELECT c.scope, c.completed, c.initial_lsn = s.confirmed_flush_lsn, s.confirmed_flush_lsn::text,
+		       c.table_checkpoints
 		FROM public.cdc_online_snapshot c
 		JOIN pg_replication_slots s ON s.slot_name = c.slot_name
 		WHERE c.slot_name = $1 AND s.active AND NOT s.temporary
 		  AND s.slot_type = 'logical' AND s.plugin = 'pgoutput' AND s.database = current_database()
 		  AND COALESCE(s.wal_status, '') NOT IN ('', 'lost')
 		  AND COALESCE((to_jsonb(s)->>'failover')::boolean, false) = false`,
-		o.slot).Scan(&storedScope, &o.completed, &atInitial, &confirmed)
+		o.slot).Scan(&storedScope, &o.completed, &atInitial, &confirmed, &checkpoints)
 	if err != nil {
 		return fmt.Errorf("validate active online slot and provisioned control row: %w", err)
 	}
+
 	o.confirmed, err = pq.ParseLSN(confirmed)
 	if err != nil {
 		return fmt.Errorf("parse online slot confirmed LSN: %w", err)
 	}
-	isOldScope := visibleScopePrefix+storedScope == o.scope
-	if storedScope == o.scope || (isOldScope && o.completed) {
-		return nil
+	if storedScope == o.scope {
+		if err := o.restoreTableCheckpoints(checkpoints); err != nil {
+			return err
+		}
+		if !o.completed || len(o.tables) == 0 {
+			return nil
+		}
+		// A completed scan can reopen when the selected set includes a new table.
+	} else if storedScope != "" || o.completed || !atInitial || len(checkpoints) != 0 {
+		return errors.New("online snapshot requires the original source scope or a dedicated slot at its unused initial LSN")
 	}
-	if isOldScope && !atInitial {
-		return errors.New("incomplete online snapshot from before visibility checks requires a fresh bootstrap")
+	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot
+		SET scope = $1, completed = false, phase = '', token = ''
+		WHERE slot_name = $2 AND scope = $3`, o.scope, o.slot, storedScope)
+	if err := onlineUpdated(tag, err); err != nil {
+		return err
 	}
-	if (storedScope != "" && !isOldScope) || o.completed || !atInitial {
-		return errors.New("online snapshot requires the original scope or a dedicated slot at its unused initial LSN")
+	o.completed = false
+	return nil
+}
+
+func (o *Online) restoreTableCheckpoints(checkpoints map[string]onlineTableCheckpoint) error {
+	if checkpoints == nil {
+		return errors.New("invalid online snapshot table checkpoints")
 	}
-	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET scope = $1 WHERE slot_name = $2 AND scope = $3`,
-		o.scope, o.slot, storedScope)
-	return onlineUpdated(tag, err)
+	remaining := make([]onlineTable, 0, len(o.tables))
+	for _, t := range o.tables {
+		if checkpoint, ok := checkpoints[t.checkpointKey()]; ok {
+			if checkpoint.Done {
+				continue
+			}
+			if checkpoint.Cursor == nil || checkpoint.Upper == nil || *checkpoint.Cursor >= *checkpoint.Upper {
+				return fmt.Errorf("invalid online snapshot checkpoint cursor for %s.%s", t.schema, t.name)
+			}
+			t.cursor, t.upper = checkpoint.Cursor, checkpoint.Upper
+		}
+		remaining = append(remaining, t)
+	}
+	if len(remaining) == 0 && !o.completed {
+		// The selection shrank after an interrupted scan. Keep one completed
+		// table as an empty window so the listener can still acknowledge END.
+		t := o.tables[len(o.tables)-1]
+		t.done = true
+		remaining = append(remaining, t)
+	}
+	o.tables = remaining
+	return nil
 }
 
 func (o *Online) Completed() bool                 { return o.completed }
@@ -247,9 +303,11 @@ func (o *Online) BeginChunk(ctx context.Context) (*OnlineChunk, error) {
 	if len(o.tables) == 0 {
 		return nil, errors.New("online snapshot exhausted without final high")
 	}
+
 	ctx, cancel := context.WithTimeout(ctx, onlineTimeout)
 	defer cancel()
 	t := o.tables[0]
+
 	chunk := &OnlineChunk{Schema: t.schema, Table: t.name, Key: t.key, Token: rand.Text()}
 	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET token = $1, phase = 'low'
 		WHERE slot_name = $2 AND scope = $3 AND NOT completed`, chunk.Token, o.slot, o.scope)
@@ -259,8 +317,8 @@ func (o *Online) BeginChunk(ctx context.Context) (*OnlineChunk, error) {
 	return chunk, nil
 }
 
-// ReadChunk reads a fresh page after the reader has processed LOW. Only a
-// successful HIGH advances the cursor.
+// ReadChunk reads a fresh page after LOW and writes HIGH. Progress is staged
+// on the chunk until the reader observes HIGH and acknowledges delivery.
 func (o *Online) ReadChunk(ctx context.Context, chunk *OnlineChunk) error {
 	ctx, cancel := context.WithTimeout(ctx, onlineTimeout)
 	defer cancel()
@@ -268,7 +326,7 @@ func (o *Online) ReadChunk(ctx context.Context, chunk *OnlineChunk) error {
 	table := pgx.Identifier{t.schema, t.name}.Sanitize()
 	key := pgx.Identifier{t.key}.Sanitize()
 	upper := t.upper
-	if upper == nil {
+	if !t.done && upper == nil {
 		if err := o.conn.QueryRow(ctx, "SELECT max("+key+")::bigint FROM "+table).Scan(&upper); err != nil {
 			return fmt.Errorf("find online snapshot upper key: %w", err)
 		}
@@ -282,11 +340,8 @@ func (o *Online) ReadChunk(ctx context.Context, chunk *OnlineChunk) error {
 	if err := onlineUpdated(tag, err); err != nil {
 		return fmt.Errorf("write online snapshot high: %w", err)
 	}
-	t.upper, t.cursor = upper, last
-	if done {
-		o.tables = o.tables[1:]
-	}
-	chunk.Last = len(o.tables) == 0
+	chunk.upper, chunk.cursor, chunk.tableDone = upper, last, done
+	chunk.Last = done && len(o.tables) == 1
 	return nil
 }
 
@@ -359,13 +414,35 @@ func (o *Online) readPage(ctx context.Context, c *OnlineChunk, table, key string
 	return last, done, nil
 }
 
-// Complete records the durable END ACK, independently of slot feedback.
-func (o *Online) Complete(ctx context.Context) error {
+// SaveCheckpoint records only the next scan position. Call it after the listener
+// acknowledges HIGH's rows (and final END).
+func (o *Online) SaveCheckpoint(ctx context.Context, c *OnlineChunk) error {
 	ctx, cancel := context.WithTimeout(ctx, onlineTimeout)
 	defer cancel()
-	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot SET phase = 'complete', completed = true
-		WHERE slot_name = $1 AND scope = $2 AND NOT completed AND phase = 'high'`, o.slot, o.scope)
-	return onlineUpdated(tag, err)
+	t := &o.tables[0]
+	checkpoint := onlineTableCheckpoint{Done: c.tableDone}
+	if !c.tableDone {
+		checkpoint.Cursor, checkpoint.Upper = c.cursor, c.upper
+	}
+	payload, err := json.Marshal(checkpoint)
+	if err != nil {
+		return err
+	}
+	tag, err := o.conn.Exec(ctx, `UPDATE public.cdc_online_snapshot
+		SET table_checkpoints = jsonb_set(table_checkpoints, ARRAY[$4::text], $5::jsonb),
+		    completed = $6, phase = CASE WHEN $6 THEN 'complete' ELSE phase END
+		WHERE slot_name = $1 AND scope = $2 AND token = $3 AND NOT completed AND phase = 'high'`,
+		o.slot, o.scope, c.Token, t.checkpointKey(), payload, c.Last)
+	if err := onlineUpdated(tag, err); err != nil {
+		return fmt.Errorf("save online snapshot checkpoint: %w", err)
+	}
+	if c.tableDone {
+		o.tables = o.tables[1:]
+	} else {
+		t.cursor, t.upper = c.cursor, c.upper
+	}
+	o.completed = c.Last
+	return nil
 }
 
 func onlineUpdated(tag pgconn.CommandTag, err error) error {

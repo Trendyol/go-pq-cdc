@@ -167,13 +167,20 @@ func runReplicationDisconnectHelper() int {
 		cfg.Slot.CreateIfNotExists = false
 		cfg.Publication.CreateIfNotExists = false
 		cfg.Snapshot = config.SnapshotConfig{
-			Enabled: true, Mode: config.SnapshotModeInitial, Strategy: config.SnapshotStrategyOnline,
+			Enabled: true, Mode: config.SnapshotModeInitial, Strategy: config.SnapshotStrategyOnline, ChunkSize: 1,
 		}
+		cfg.StatusUpdateInterval = new(time.Duration)
 	}
 
 	ctx := context.Background()
+	acknowledgedFirstRow := false
 	connector, err := cdc.NewConnector(ctx, cfg, func(lCtx *replication.ListenerContext) {
 		if snap, ok := lCtx.Message.(*format.Snapshot); onlineCrash && ok && snap.EventType == format.SnapshotEventTypeData {
+			if !acknowledgedFirstRow {
+				acknowledgedFirstRow = true
+				_ = lCtx.Ack()
+				return
+			}
 			fmt.Println(replicationDisconnectHelperReady)
 			<-lCtx.Context.Done() // The parent kills this process before it can ACK the chunk.
 			return
